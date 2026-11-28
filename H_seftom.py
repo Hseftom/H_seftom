@@ -68,7 +68,7 @@ import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
-__version__ = "2.4.1"
+__version__ = "2.4.2"
 
 
 def _prog_name() -> str:
@@ -248,6 +248,38 @@ def download(url: str, out_path: str, headers: dict | None = None,
 YSP_API = "https://playvv.yangshipin.cn/playvinfo"
 
 
+def _yangshipin_vid(url: str) -> str:
+    """从链接里取 vid：先看 URL，再跟随短链看最终 URL，最后读落地页 HTML。"""
+    def pick(text: str) -> str | None:
+        m = (re.search(r"[?&]vid=([a-z0-9]+)", text, re.I)
+             or re.search(r'"vid"\s*:\s*"([a-z0-9]+)"', text, re.I)
+             or re.search(r"""vid\s*=\s*["']([a-z0-9]+)""", text, re.I)
+             or re.search(r"vid%3D([a-z0-9]+)", text, re.I))
+        return m.group(1) if m else None
+
+    vid = pick(url)
+    if vid:
+        return vid
+
+    final = url
+    try:
+        final = follow_redirect(url, {"User-Agent": UA_DESKTOP})
+    except Exception:  # noqa: BLE001
+        pass
+    vid = pick(final)
+    if vid:
+        return vid
+
+    try:
+        html = http_get(final, {"User-Agent": UA_DESKTOP}).read().decode("utf-8", "ignore")
+    except Exception as e:  # noqa: BLE001
+        raise DownloadError(f"打开央视频页面失败：{type(e).__name__}") from e
+    vid = pick(html) or pick(urllib.parse.unquote(html))
+    if not vid:
+        raise DownloadError("无法从链接解析 video id（短链可能已失效，或页面改为 JS 渲染）")
+    return vid
+
+
 def yangshipin(url: str, out_dir: str, force: bool = False) -> str:
     try:
         from Crypto.Cipher import AES
@@ -255,13 +287,7 @@ def yangshipin(url: str, out_dir: str, force: bool = False) -> str:
     except ImportError:
         raise DownloadError("需要 pycryptodome：pip install pycryptodome")
 
-    m = re.search(r"vid=([a-z0-9]+)", url)
-    if not m:
-        html = http_get(url, {"User-Agent": UA_DESKTOP}).read().decode("utf-8", "ignore")
-        m = re.search(r"vid=([a-z0-9]+)", html) or re.search(r'"vid":"([a-z0-9]+)"', html)
-        if not m:
-            raise DownloadError("无法从链接解析 video id")
-    vid = m.group(1)
+    vid = _yangshipin_vid(url)
     guid = uuid.uuid4().hex
 
     def ckey(rnd: str) -> str:
@@ -728,9 +754,11 @@ def _douyin_pick_best(detail: dict) -> tuple[str | None, str, str]:
     # ① 码率从高到低，取第一个非 bytevc 的 H.264 直链
     for br in sorted((v.get("bit_rate") or []), key=lambda x: -(x.get("bit_rate") or 0)):
         bpa = br.get("play_addr") or {}
-        url_key = bpa.get("url_key") or ""
-        # bytevc1 / bytevc2 是字节自研 h265/vvc，普通播放器打不开，必须排除
-        if bpa.get("url_list") and "bytevc" not in url_key:
+        url_key = (bpa.get("url_key") or "").lower()
+        # bytevc1/2 是字节自研 h265/vvc，普通播放器打不开；字段名各版本不一，全部兼容
+        is_bytevc = ("bytevc" in url_key or "h265" in url_key or "hevc" in url_key
+                     or bool(br.get("is_bytevc1")) or bool(br.get("is_h265")))
+        if bpa.get("url_list") and not is_bytevc:
             cand.append(bpa["url_list"][0])
 
     # ② 兜底：默认播放流 / 下载流（仅在 bit_rate 全部不可用时才会被选中）

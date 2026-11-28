@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""H_seftom v2.4.1 单元测试（无网络 / 纯逻辑）。
+"""H_seftom v2.4.2 单元测试（无网络 / 纯逻辑）。
 
 覆盖：版本与导入、来源判定、作品 ID 解析、文件名与体积工具、
 H.264 SPS 宽高解析、ADTS 分帧、MP4 box 组装。
@@ -22,7 +22,7 @@ SPS_1280x720 = bytes.fromhex("6764001facd9805005bb0110000003001000000780f18319a0
 # ============================ 模块元信息 ============================
 class TestModuleMeta:
     def test_version_is_2_4(self) -> None:
-        assert H.__version__ == "2.4.1"
+        assert H.__version__ == "2.4.2"
 
     def test_import_has_no_side_effect(self, project_root) -> None:
         """导入模块不应执行下载、不应产生输出（与 `python H_seftom.py` 主流程解耦）。"""
@@ -37,7 +37,7 @@ class TestModuleMeta:
             timeout=60,
         )
         assert proc.returncode == 0, proc.stderr
-        assert proc.stdout.strip() == "2.4.1"
+        assert proc.stdout.strip() == "2.4.2"
         # 导入期不应打印进度/提示
         assert proc.stderr == ""
 
@@ -147,6 +147,39 @@ class TestIdParsers:
 
 
 # ============================ 通用工具 ============================
+class TestYangshipinVid:
+    """央视频短链解析：URL → 重定向 → 落地页 HTML 三级兜底。"""
+
+    class _Resp:
+        def __init__(self, text: str) -> None:
+            self._text = text
+
+        def read(self) -> bytes:
+            return self._text.encode("utf-8")
+
+    def test_vid_from_url(self) -> None:
+        assert H._yangshipin_vid("https://m.yangshipin.cn/video?vid=abc123") == "abc123"
+
+    def test_vid_from_redirect(self, monkeypatch) -> None:
+        monkeypatch.setattr(H, "follow_redirect",
+                            lambda *a, **k: "https://m.yangshipin.cn/video?vid=xyz789")
+        assert H._yangshipin_vid("https://yspapp.cn/1XyZ") == "xyz789"
+
+    def test_vid_from_html(self, monkeypatch) -> None:
+        monkeypatch.setattr(H, "follow_redirect",
+                            lambda *a, **k: "https://m.yangshipin.cn/portrait_video")
+        monkeypatch.setattr(H, "http_get",
+                            lambda *a, **k: self._Resp('<script>var vid="html123";</script>'))
+        assert H._yangshipin_vid("https://yspapp.cn/abc") == "html123"
+
+    def test_no_vid_raises(self, monkeypatch) -> None:
+        monkeypatch.setattr(H, "follow_redirect",
+                            lambda *a, **k: "https://m.yangshipin.cn/portrait_video")
+        monkeypatch.setattr(H, "http_get", lambda *a, **k: self._Resp("<html>no id</html>"))
+        with pytest.raises(H.DownloadError):
+            H._yangshipin_vid("https://yspapp.cn/abc")
+
+
 class TestUtils:
     @pytest.mark.parametrize(
         "illegal",
@@ -386,11 +419,31 @@ class TestDouyinPickBest:
 
 
 # ============================ CLI 冒烟 ============================
+    def test_is_bytevc1_flag_is_skipped(self) -> None:
+        detail = {"video": {"bit_rate": [
+            {"bit_rate": 9000, "is_bytevc1": 1,
+             "play_addr": {"url_key": "v0", "url_list": ["https://cdn/hevc.mp4"]}},
+            {"bit_rate": 4000,
+             "play_addr": {"url_key": "v0", "url_list": ["https://cdn/h264.mp4"]}},
+        ]}}
+        url, _, _ = H._douyin_pick_best(detail)
+        assert url == "https://cdn/h264.mp4"
+
+    def test_is_h265_flag_is_skipped(self) -> None:
+        detail = {"video": {"bit_rate": [
+            {"bit_rate": 9000, "is_h265": 1,
+             "play_addr": {"url_key": "normal", "url_list": ["https://cdn/h265.mp4"]}},
+            {"bit_rate": 3000,
+             "play_addr": {"url_key": "normal", "url_list": ["https://cdn/h264.mp4"]}},
+        ]}}
+        url, _, _ = H._douyin_pick_best(detail)
+        assert url == "https://cdn/h264.mp4"
+
 class TestCliSmoke:
     def test_version_flag(self, run_cli) -> None:
         proc = run_cli("--version")
         assert proc.returncode == 0
-        assert "2.4.1" in (proc.stdout or "")
+        assert "2.4.2" in (proc.stdout or "")
 
     def test_detect_flag_does_not_download(self, run_cli, work_dir) -> None:
         proc = run_cli("https://www.bilibili.com/video/BV1GJ411x7h7",

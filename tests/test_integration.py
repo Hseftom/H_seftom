@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""H_seftom v2.4.1 集成测试（需要网络）。
+"""H_seftom v2.4.2 集成测试（需要网络）。
 
 重点验证「没有 ffmpeg 也能出可播放 MP4」这条核心承诺：
     TS → 内置纯 Python 转封装 → faststart MP4（PyAV 可解码）
