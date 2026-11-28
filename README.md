@@ -1,0 +1,89 @@
+# H_seftom
+
+一个命令行视频下载器。自动识别视频来源，走对应平台的最快路径；不认识的站点自己嗅探，实在不行用内置 yt-dlp 兜底。
+
+## 支持范围
+
+| 来源 | 方式 | 说明 |
+|---|---|---|
+| 央视频 | playvinfo + cKey 签名 | 直取 CDN 源文件 |
+| 微信公众号 | 解析文章内嵌视频信息 | 自动选最高清晰度 |
+| 哔哩哔哩 | playurl durl 单文件 | 匿名 720P，免 ffmpeg 合并；支持 b23.tv、BV/av、多 P |
+| 快手 | 移动端分享页 | 优先无水印高清档 |
+| 抖音 | 无头浏览器访客态 | 无需登录，按码率选最高 |
+| 其他站点 | 页面静态解析 → 浏览器抓包 → HLS 分段下载 | 支持 AES-128 加密的 m3u8 |
+| 全部 | 内置 yt-dlp 兜底 | 上面都失败时自动再试一次 |
+
+## 快速开始
+
+单文件版（需要本机有 Python 3.9+，无需安装任何依赖之外的东西）：
+
+```bash
+python H_seftom.pyz "https://www.bilibili.com/video/BV1xx411c7mD"
+```
+
+源码版（clone 后直接跑，yt-dlp 用 pip 装的那份）：
+
+```bash
+pip install yt-dlp
+python H_seftom.py "链接或分享文案"
+```
+
+想把 yt-dlp 打进去做成单文件，运行：
+
+```bash
+python build.py        # 生成 H_seftom.pyz
+```
+
+把整段分享文案直接丢进去也行，程序会自己找出链接：
+
+```bash
+python H_seftom.pyz "7.88 复制打开抖音… https://v.douyin.com/xxxx/"
+```
+
+## 参数
+
+| 参数 | 作用 |
+|---|---|
+| `-o, --out 目录` | 保存目录，默认桌面 |
+| `-d, --detect` | 只判定来源并打印，不下载 |
+| `--as 平台` | 强制指定平台：yangshipin / weixin / bilibili / kuaishou / douyin / generic / ytdlp |
+| `-f, --force` | 覆盖同名文件（默认自动改名保留旧的） |
+| `--yt-dlp` | 跳过本地解析，直接走 yt-dlp |
+| `--no-fallback` | 关闭自动兜底 |
+| `-V` | 版本号 |
+
+支持一次传多个链接，会逐个下载并汇总成功/失败数量。
+
+## 运行依赖
+
+- **playwright**：抖音和通用嗅探需要，复用系统已装的 Edge/Chrome，不用额外下载浏览器内核
+- **pycryptodome**：央视频签名与 m3u8 解密
+- **ffmpeg**（可选）：装了会把 HLS 的 `.ts` 自动封装成 `.mp4`，也能下载只有分离音视频流的站点
+- **yt-dlp**：单文件版已内置；从源码运行需 `pip install yt-dlp`，或用 `build.py` 自行打包
+
+```bash
+pip install playwright pycryptodome yt-dlp
+```
+
+## 常见问题
+
+**B站只有 720P？** 匿名上限就是 720P。要 1080P+ 需先登录，把浏览器里的 `SESSDATA` 值设成环境变量：
+
+```bash
+set BILI_SESSDATA=你的值
+```
+
+**下载出来是 `.ts` 不是 `.mp4`？** 该站只有 HLS 流，且本机没装 ffmpeg。装上后会自动转封装，或直接用支持 ts 的播放器打开。
+
+**抖音报找不到浏览器？** 需要系统里有 Microsoft Edge 或 Chrome。
+
+**下载失败时看到两段错误？** 表示本程序和 yt-dlp 都没成功，格式为 `原错误；yt-dlp 兜底也失败：…`。
+
+## 免责声明
+
+本项目仅供个人学习与技术研究使用，请勿用于批量抓取、二次分发或任何侵犯版权的内容。使用者需自行承担因使用本工具产生的一切法律责任，作者不对任何滥用行为负责。下载他人作品前请确认你拥有相应权利或已获得授权。
+
+## 第三方组件
+
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) — Unlicense，单文件发行版中已内置，源码仓库通过依赖安装
