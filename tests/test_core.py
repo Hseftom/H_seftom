@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""H_seftom v2.4 单元测试（无网络 / 纯逻辑）。
+"""H_seftom v2.4.1 单元测试（无网络 / 纯逻辑）。
 
 覆盖：版本与导入、来源判定、作品 ID 解析、文件名与体积工具、
 H.264 SPS 宽高解析、ADTS 分帧、MP4 box 组装。
@@ -22,7 +22,7 @@ SPS_1280x720 = bytes.fromhex("6764001facd9805005bb0110000003001000000780f18319a0
 # ============================ 模块元信息 ============================
 class TestModuleMeta:
     def test_version_is_2_4(self) -> None:
-        assert H.__version__ == "2.4"
+        assert H.__version__ == "2.4.1"
 
     def test_import_has_no_side_effect(self, project_root) -> None:
         """导入模块不应执行下载、不应产生输出（与 `python H_seftom.py` 主流程解耦）。"""
@@ -37,7 +37,7 @@ class TestModuleMeta:
             timeout=60,
         )
         assert proc.returncode == 0, proc.stderr
-        assert proc.stdout.strip() == "2.4"
+        assert proc.stdout.strip() == "2.4.1"
         # 导入期不应打印进度/提示
         assert proc.stderr == ""
 
@@ -390,7 +390,7 @@ class TestCliSmoke:
     def test_version_flag(self, run_cli) -> None:
         proc = run_cli("--version")
         assert proc.returncode == 0
-        assert "2.4" in (proc.stdout or "")
+        assert "2.4.1" in (proc.stdout or "")
 
     def test_detect_flag_does_not_download(self, run_cli, work_dir) -> None:
         proc = run_cli("https://www.bilibili.com/video/BV1GJ411x7h7",

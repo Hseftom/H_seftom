@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""H_seftom v2.4 集成测试（需要网络）。
+"""H_seftom v2.4.1 集成测试（需要网络）。
 
 重点验证「没有 ffmpeg 也能出可播放 MP4」这条核心承诺：
     TS → 内置纯 Python 转封装 → faststart MP4（PyAV 可解码）
@@ -16,6 +16,7 @@ import os
 import shutil
 import struct
 import threading
+import time
 import urllib.request
 from pathlib import Path
 
@@ -36,10 +37,20 @@ pytestmark = pytest.mark.network
 
 # ============================ 辅助 ============================
 def _fetch(url: str, dest: Path) -> Path:
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=90) as r, open(dest, "wb") as f:
-        shutil.copyfileobj(r, f)
-    return dest
+    """下载测试分片；公开 CDN 偶发抖动，重试 3 次再放弃。"""
+    last: Exception | None = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
+                shutil.copyfileobj(r, f)
+            if dest.stat().st_size > 0:
+                return dest
+            raise OSError("空响应")
+        except Exception as e:  # noqa: BLE001
+            last = e
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"测试分片下载失败（重试 3 次）：{url}：{last}") from last
 
 
 def _top_level_boxes(path: Path) -> list[bytes]:

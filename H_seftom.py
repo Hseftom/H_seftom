@@ -68,7 +68,7 @@ import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
-__version__ = "2.4"
+__version__ = "2.4.1"
 
 
 def _prog_name() -> str:
