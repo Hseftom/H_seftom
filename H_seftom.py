@@ -713,24 +713,40 @@ def douyin_id(text: str) -> str | None:
 
 
 def _douyin_pick_best(detail: dict) -> tuple[str | None, str, str]:
-    """按码率选最高且可播放的直链（参考 yt-dlp 的 _parse_aweme_video_app）。"""
+    """优先取最高码率的 H.264 直链（跳过 bytevc1/2），没有再退回 play_addr / download_addr。
+
+    参考 yt-dlp 的 _parse_aweme_video_app：bit_rate 列表本身就是清晰度候选，
+    按 bit_rate 降序遍历，第一个可用直链即为最高清晰度，因此必须排在
+    play_addr（通常是 720P、可能带水印的默认流）之前，否则恒回退到低清。
+    """
     v = detail.get("video", {}) or {}
     desc = (detail.get("desc") or "").strip()
     author = (detail.get("author") or {}).get("nickname", "")
 
-    urls: list[str] = []
-    pa = v.get("play_addr") or {}
-    if pa.get("url_list"):
-        urls.extend(pa["url_list"])
+    cand: list[str] = []
+
+    # ① 码率从高到低，取第一个非 bytevc 的 H.264 直链
     for br in sorted((v.get("bit_rate") or []), key=lambda x: -(x.get("bit_rate") or 0)):
         bpa = br.get("play_addr") or {}
-        # bytevc1 / bytevc2 是字节自研 h265/vvc，普通播放器打不开
-        if bpa.get("url_list") and "bytevc" not in bpa.get("url_key", ""):
-            urls.extend(bpa["url_list"])
-    da = v.get("download_addr") or {}
-    if da.get("url_list"):
-        urls.extend(da["url_list"])
-    return (urls[0] if urls else None), desc, author
+        url_key = bpa.get("url_key") or ""
+        # bytevc1 / bytevc2 是字节自研 h265/vvc，普通播放器打不开，必须排除
+        if bpa.get("url_list") and "bytevc" not in url_key:
+            cand.append(bpa["url_list"][0])
+
+    # ② 兜底：默认播放流 / 下载流（仅在 bit_rate 全部不可用时才会被选中）
+    for name in ("play_addr", "download_addr"):
+        addr = v.get(name) or {}
+        if addr.get("url_list"):
+            cand.append(addr["url_list"][0])
+
+    # 去重，避免兜底链接与已选中的码率链接重复
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for u in cand:
+        if u and u not in seen:
+            seen.add(u)
+            uniq.append(u)
+    return (uniq[0] if uniq else None), desc, author
 
 
 def _browser_paths() -> list[str]:
@@ -2304,6 +2320,7 @@ DOMAIN_RULES = (
     ("mp.weixin.qq.com", "weixin"),
     ("yangshipin.cn", "yangshipin"),
     ("yangshipin.com", "yangshipin"),
+    ("yspapp.cn", "yangshipin"),  # 央视频官方短链域名
     ("bilibili.com", "bilibili"),
     ("b23.tv", "bilibili"),
     ("kuaishou.com", "kuaishou"),
