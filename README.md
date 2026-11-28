@@ -16,7 +16,25 @@
 
 ## 快速开始
 
-**① 单文件版，解压即用**（yt-dlp 已打包在内，只需本机有 Python 3.9+）
+**① 一条命令安装**（推荐）
+
+```bash
+pip install h-seftom            # PyPI 正式包
+pip install "h-seftom[ytdlp]"   # 同时装上 yt-dlp 通道
+```
+
+安装后命令为 `h-seftom "链接或分享文案"`。国内如果 PyPI 慢，用下面任一条：
+
+```bash
+# 走镜像取 main 分支（始终最新，不用翻墙也不用装 git）
+pip install "https://ghproxy.net/https://github.com/Hseftom/H_seftom/archive/refs/heads/main.zip"
+
+# 或从 Gitee 取 wheel 再本地安装（Gitee 会拦 pip 默认 UA，所以先 curl）
+curl -LO https://gitee.com/hseftom/H_seftom/releases/download/v2.3/h_seftom-2.3-py3-none-any.whl
+pip install ./h_seftom-2.3-py3-none-any.whl
+```
+
+**② 单文件版，解压即用**（yt-dlp 已打包在内，只需本机有 Python 3.9+）
 
 | 渠道 | 下载地址 |
 |---|---|
@@ -25,20 +43,6 @@
 
 ```bash
 python H_seftom.pyz "链接或分享文案"
-```
-
-**② 装成命令 `h-seftom`**
-
-```bash
-# 一条命令，不用翻墙也不用装 git（走镜像取 main 分支，始终最新）
-pip install "https://ghproxy.net/https://github.com/Hseftom/H_seftom/archive/refs/heads/main.zip"
-```
-
-国内也可以从 Gitee 取 wheel 再本地安装（Gitee 会拦 pip 的默认 UA，所以先用 curl 下载）：
-
-```bash
-curl -LO https://gitee.com/hseftom/H_seftom/releases/download/v2.3/h_seftom-2.3-py3-none-any.whl
-pip install ./h_seftom-2.3-py3-none-any.whl
 ```
 
 **③ 源码运行**（clone 后，yt-dlp 用 pip 装的那份）
@@ -53,7 +57,7 @@ python H_seftom.py "链接"
 - https://cdn.jsdelivr.net/gh/Hseftom/H_seftom@main/H_seftom.py
 - https://raw.githack.com/Hseftom/H_seftom/main/H_seftom.py
 
-仓库地址：[GitHub](https://github.com/Hseftom/H_seftom) ｜ [Gitee 镜像](https://gitee.com/hseftom/H_seftom)
+仓库地址：[GitHub](https://github.com/Hseftom/H_seftom) ｜ [Gitee 镜像](https://gitee.com/hseftom/H_seftom) ｜ [PyPI](https://pypi.org/project/h-seftom/)
 
 想把 yt-dlp 打进去做成单文件，运行：
 
