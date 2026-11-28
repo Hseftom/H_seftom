@@ -68,7 +68,7 @@ import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
-__version__ = "2.4.2"
+__version__ = "2.4.3"
 
 
 def _prog_name() -> str:
@@ -248,16 +248,62 @@ def download(url: str, out_path: str, headers: dict | None = None,
 YSP_API = "https://playvv.yangshipin.cn/playvinfo"
 
 
-def _yangshipin_vid(url: str) -> str:
-    """从链接里取 vid：先看 URL，再跟随短链看最终 URL，最后读落地页 HTML。"""
-    def pick(text: str) -> str | None:
-        m = (re.search(r"[?&]vid=([a-z0-9]+)", text, re.I)
-             or re.search(r'"vid"\s*:\s*"([a-z0-9]+)"', text, re.I)
-             or re.search(r"""vid\s*=\s*["']([a-z0-9]+)""", text, re.I)
-             or re.search(r"vid%3D([a-z0-9]+)", text, re.I))
-        return m.group(1) if m else None
+def _pick_yangshipin_vid(text: str) -> str | None:
+    """从 URL / JSON / HTML 里提取央视频 vid。"""
+    if not text:
+        return None
+    m = (re.search(r"[?&]vid=([a-z0-9]+)", text, re.I)
+         or re.search(r'"vid"\s*:\s*"([a-z0-9]+)"', text, re.I)
+         or re.search(r"""vid\s*=\s*["']([a-z0-9]+)""", text, re.I)
+         or re.search(r"vid%3D([a-z0-9]+)", text, re.I))
+    return m.group(1) if m else None
 
-    vid = pick(url)
+
+def _yangshipin_vid_via_browser(url: str) -> str | None:
+    """落地页纯 JS 渲染时，用无头浏览器从网络请求 / 页面内容里捞 vid。"""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return None
+
+    found: list[str] = []
+
+    def on_request(req):
+        v = _pick_yangshipin_vid(req.url)
+        if v and v not in found:
+            found.append(v)
+
+    with sync_playwright() as p:
+        try:
+            browser = _launch_browser(p, headless=True)
+        except DownloadError:
+            return None
+        try:
+            ctx = browser.new_context(locale="zh-CN", user_agent=UA_DESKTOP)
+            page = ctx.new_page()
+            page.on("request", on_request)
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            except Exception:  # noqa: BLE001
+                pass
+            deadline = time.time() + 12
+            while time.time() < deadline and not found:
+                try:
+                    v = _pick_yangshipin_vid(page.content())
+                    if v:
+                        found.append(v)
+                        break
+                    page.wait_for_timeout(600)
+                except Exception:  # noqa: BLE001
+                    break
+        finally:
+            browser.close()
+    return found[0] if found else None
+
+
+def _yangshipin_vid(url: str) -> str:
+    """从链接里取 vid：URL → 短链重定向后的 URL → 落地页 HTML → 无头浏览器。"""
+    vid = _pick_yangshipin_vid(url)
     if vid:
         return vid
 
@@ -266,7 +312,7 @@ def _yangshipin_vid(url: str) -> str:
         final = follow_redirect(url, {"User-Agent": UA_DESKTOP})
     except Exception:  # noqa: BLE001
         pass
-    vid = pick(final)
+    vid = _pick_yangshipin_vid(final)
     if vid:
         return vid
 
@@ -274,10 +320,14 @@ def _yangshipin_vid(url: str) -> str:
         html = http_get(final, {"User-Agent": UA_DESKTOP}).read().decode("utf-8", "ignore")
     except Exception as e:  # noqa: BLE001
         raise DownloadError(f"打开央视频页面失败：{type(e).__name__}") from e
-    vid = pick(html) or pick(urllib.parse.unquote(html))
-    if not vid:
-        raise DownloadError("无法从链接解析 video id（短链可能已失效，或页面改为 JS 渲染）")
-    return vid
+    vid = _pick_yangshipin_vid(html) or _pick_yangshipin_vid(urllib.parse.unquote(html))
+    if vid:
+        return vid
+
+    vid = _yangshipin_vid_via_browser(final)
+    if vid:
+        return vid
+    raise DownloadError("无法从链接解析 video id（短链可能已失效，或落地页需要浏览器渲染）")
 
 
 def yangshipin(url: str, out_dir: str, force: bool = False) -> str:

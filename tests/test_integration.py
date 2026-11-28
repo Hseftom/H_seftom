@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""H_seftom v2.4.2 集成测试（需要网络）。
+"""H_seftom v2.4.3 集成测试（需要网络）。
 
 重点验证「没有 ffmpeg 也能出可播放 MP4」这条核心承诺：
     TS → 内置纯 Python 转封装 → faststart MP4（PyAV 可解码）
@@ -261,3 +261,17 @@ class TestDashMerge:
         key = H.bilibili_id("BV1GJ411x7h7")
         assert key == "BV1GJ411x7h7"
         pytest.skip("DASH 合并未纳入本次自动化（见测试报告「未覆盖项」）")
+
+@pytest.mark.network
+def test_real_yspapp_short_link_resolves_vid() -> None:
+    """真实央视频短链（HTML meta refresh）应能解析出 vid；短链失效则跳过。"""
+    url = "https://yspapp.cn/v3j"
+    try:
+        vid = H._yangshipin_vid(url)
+    except H.DownloadError as e:
+        if "打开央视频页面失败" in str(e):
+            pytest.skip(f"短链不可达：{e}")
+        raise
+    except Exception as e:  # noqa: BLE001
+        pytest.skip(f"网络不可用：{type(e).__name__}: {e}")
+    assert vid and len(vid) >= 5
