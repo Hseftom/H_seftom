@@ -24,8 +24,15 @@ pip install "h-seftom[ytdlp]"   # 同时装上 yt-dlp 通道
 ```
 
 ```bash
+# 国内可直接装，不用翻墙也不用装 git（走镜像取压缩包，始终是最新 main）
+pip install "https://ghproxy.net/https://github.com/Hseftom/H_seftom/archive/refs/heads/main.zip"
+```
+
+```bash
 # 不装包：下载 Releases 里的单文件版，解压后直接跑，yt-dlp 已打包在内
 python H_seftom.pyz "链接"
+# 国内镜像下载：
+# https://ghproxy.net/https://github.com/Hseftom/H_seftom/releases/download/v2.3/H_seftom-2.3.zip
 ```
 
 ```bash
@@ -33,6 +40,11 @@ python H_seftom.pyz "链接"
 pip install yt-dlp
 python H_seftom.py "链接"
 ```
+
+脚本本身也可直接取用（CDN 直链，改完即生效）：
+
+- https://cdn.jsdelivr.net/gh/Hseftom/H_seftom@main/H_seftom.py
+- https://raw.githack.com/Hseftom/H_seftom/main/H_seftom.py
 
 想把 yt-dlp 打进去做成单文件，运行：
 
