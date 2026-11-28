@@ -1,7 +1,7 @@
 """重建单文件发行版 H_seftom.pyz。
 
 用法：
-    python build.py
+    python make_pyz.py
 
 会把 H_seftom.py 作为 __main__.py，并连同 yt-dlp 一起压进 H_seftom.pyz。
 yt-dlp 来源优先级：本目录 vendor/yt_dlp > 当前 Python 环境已安装的 yt-dlp。

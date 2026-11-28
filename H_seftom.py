@@ -65,6 +65,19 @@ from concurrent.futures import ThreadPoolExecutor
 
 __version__ = "2.3"
 
+
+def _prog_name() -> str:
+    """显示用的程序名：随调用方式变化（python H_seftom.py / .pyz / pip 装好的 h-seftom）。"""
+    name = os.path.basename(sys.argv[0] or "").strip()
+    for ext in (".exe", ".pyz", ".py", ".PY", ".EXE", ".PYZ"):
+        if name.endswith(ext):
+            name = name[: -len(ext)]
+            break
+    return name or "H_seftom"
+
+
+PROG = _prog_name()
+
 # 内置 yt-dlp：优先用随程序携带的 vendor/yt_dlp（源码运行时生效；
 # 打包成 .pyz 后 yt_dlp 就在压缩包根目录，import 直接命中）。
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -941,7 +954,7 @@ def yt_dlp_dl(url: str, out_dir: str, force: bool = False) -> str:
     except ImportError:
         raise DownloadError(
             "未找到 yt-dlp：单文件版本应内置；源码版请 pip install yt-dlp，"
-            "或把 yt_dlp 放到 vendor/ 后用 build.py 重新打包")
+            "或把 yt_dlp 放到 vendor/ 后用 make_pyz.py 重新打包")
 
     os.makedirs(out_dir, exist_ok=True)
     # 没有 ffmpeg 时只能要「音视频同在一个文件」的格式，否则 yt-dlp 会因无法合并而中止
@@ -1136,7 +1149,7 @@ HANDLERS = {
 # ============================ 主流程 ============================
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="H_seftom.py",
+        prog=PROG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description="统一视频下载器：央视频 / 微信公众号 / 哔哩哔哩 / 快手 / 抖音 + 未知站点通用嗅探",
         epilog="""示例:
@@ -1159,7 +1172,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="直接用 yt-dlp 下载（跳过本程序自己的解析）")
     p.add_argument("--no-fallback", action="store_true",
                    help="禁用自动兜底（默认本程序失败后会自动改用 yt-dlp 再试一次）")
-    p.add_argument("-V", "--version", action="version", version=f"H_seftom.py {__version__}")
+    p.add_argument("-V", "--version", action="version", version=f"{PROG} {__version__}")
     return p
 
 

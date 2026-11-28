@@ -10,7 +10,7 @@ logs/
 H_seftom.pyz
 
 # 内置的 yt-dlp 第三方源码不入库（含上游公开测试密钥，且体积 9.6MB）
-# 单文件版由 build.py 把 yt-dlp 打进 H_seftom.pyz
+# 单文件版由 make_pyz.py 把 yt-dlp 打进 H_seftom.pyz
 vendor/
 
 # 早期试验脚本，不随仓库发布
@@ -19,3 +19,8 @@ douyin_guest_dl.py
 read_edge_cookie.py
 ysp_download.py
 wx_video_url.txt
+
+# Python 打包中间产物
+build/
+dist_pkg/
+*.egg-info/

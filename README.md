@@ -16,29 +16,34 @@
 
 ## 快速开始
 
-单文件版（需要本机有 Python 3.9+，无需安装任何依赖之外的东西）：
+三种安装方式任选一种：
 
 ```bash
-python H_seftom.pyz "https://www.bilibili.com/video/BV1xx411c7mD"
+pip install h-seftom            # PyPI（推荐，命令为 h-seftom）
+pip install "h-seftom[ytdlp]"   # 同时装上 yt-dlp 通道
 ```
 
-源码版（clone 后直接跑，yt-dlp 用 pip 装的那份）：
+```bash
+# 不装包：下载 Releases 里的单文件版，解压后直接跑，yt-dlp 已打包在内
+python H_seftom.pyz "链接"
+```
 
 ```bash
+# 源码运行（clone 后，yt-dlp 用 pip 装的那份）
 pip install yt-dlp
-python H_seftom.py "链接或分享文案"
+python H_seftom.py "链接"
 ```
 
 想把 yt-dlp 打进去做成单文件，运行：
 
 ```bash
-python build.py        # 生成 H_seftom.pyz
+python make_pyz.py     # 生成 H_seftom.pyz
 ```
 
 把整段分享文案直接丢进去也行，程序会自己找出链接：
 
 ```bash
-python H_seftom.pyz "7.88 复制打开抖音… https://v.douyin.com/xxxx/"
+h-seftom "7.88 复制打开抖音… https://v.douyin.com/xxxx/"
 ```
 
 ## 参数
@@ -60,7 +65,7 @@ python H_seftom.pyz "7.88 复制打开抖音… https://v.douyin.com/xxxx/"
 - **playwright**：抖音和通用嗅探需要，复用系统已装的 Edge/Chrome，不用额外下载浏览器内核
 - **pycryptodome**：央视频签名与 m3u8 解密
 - **ffmpeg**（可选）：装了会把 HLS 的 `.ts` 自动封装成 `.mp4`，也能下载只有分离音视频流的站点
-- **yt-dlp**：单文件版已内置；从源码运行需 `pip install yt-dlp`，或用 `build.py` 自行打包
+- **yt-dlp**：单文件版已内置；从源码运行需 `pip install yt-dlp`，或用 `make_pyz.py` 自行打包
 
 ```bash
 pip install playwright pycryptodome yt-dlp

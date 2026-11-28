@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "h-seftom"
+version = "2.3"
+description = "五平台统一视频下载器：央视频 / 微信公众号 / 哔哩哔哩 / 快手 / 抖音，含未知站点通用嗅探"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Hseftom" }]
+keywords = ["video", "downloader", "bilibili", "douyin", "kuaishou", "hls"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Environment :: Console",
+    "Operating System :: OS Independent",
+    "Topic :: Multimedia :: Video",
+]
+
+dependencies = [
+    "playwright>=1.40",
+    "pycryptodome>=3.19",
+]
+
+[project.optional-dependencies]
+# 需要 yt-dlp 通道与兜底时安装：pip install "h-seftom[ytdlp]"
+ytdlp = ["yt-dlp>=2024.1.1"]
+
+[project.scripts]
+h-seftom = "H_seftom:main"
+
+[project.urls]
+Homepage = "https://github.com/Hseftom/H_seftom"
+Repository = "https://github.com/Hseftom/H_seftom"
+Changelog = "https://github.com/Hseftom/H_seftom/releases"
+
+[tool.setuptools]
+py-modules = ["H_seftom"]
