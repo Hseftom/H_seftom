@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "h-seftom"
-version = "2.3"
-description = "五平台统一视频下载器：央视频 / 微信公众号 / 哔哩哔哩 / 快手 / 抖音，含未知站点通用嗅探"
+version = "2.4"
+description = "五平台统一视频下载器：央视频 / 微信公众号 / 哔哩哔哩 / 快手 / 抖音，含未知站点通用嗅探，一律输出可直接播放的 MP4"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
@@ -27,6 +27,8 @@ dependencies = [
 [project.optional-dependencies]
 # 需要 yt-dlp 通道与兜底时安装：pip install "h-seftom[ytdlp]"
 ytdlp = ["yt-dlp>=2024.1.1"]
+# B站扫码登录时在终端画二维码（不装则打印链接）
+login = ["qrcode>=7.4"]
 
 [project.scripts]
 h-seftom = "H_seftom:main"

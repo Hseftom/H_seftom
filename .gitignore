@@ -24,3 +24,6 @@ wx_video_url.txt
 build/
 dist_pkg/
 *.egg-info/
+
+# 本地调试产物
+_test/

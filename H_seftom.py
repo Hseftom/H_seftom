@@ -24,12 +24,13 @@ H_seftom.py —— 五平台统一视频下载器（单文件程序）
     央视频  playvinfo 接口 + cKey 8.1 签名（AES-128-CBC），直取 CDN mp4。
     公众号  解析文章 HTML 里的 mp_video_trans_info，取 mpvideo.qpic.cn 直链，
             按 height 选最高清晰度；旧的 /mp/videoplayer 匿名接口已失效。
-    B站     playurl 用 fnval=1（durl 单文件 muxed），匿名 720P 且免 ffmpeg；
-            支持 b23.tv 短链、BV/av 号、多 P；设 BILI_SESSDATA 可上 1080P+。
+    B站     先查 nav 判断登录态：已登录直接按 4K/1080P+ 请求；未登录会问
+            1) 扫码登录 2) 不登录（720P）。playurl 用 fnval=1（durl 单文件
+            muxed），免 ffmpeg；支持 b23.tv 短链、BV/av 号、多 P。
     快手    移动端分享页 v.m.chenzhongtech.com/fw/photo/{id} 内嵌无水印直链，
             优先 hd 高清档；接口版会触发验证码，所以只抓 HTML。
-    抖音    无头 Edge 打开视频页，抖音下发访客 cookie，截获 aweme/detail 响应，
-            按码率选最高可播直链；无需账号、cookie、签名。
+    抖音    无头 Edge 打开视频页，截获 aweme/detail 响应；抓不到就自动弹出
+            有头浏览器，用户可登录也可不登录，页面播出来即下载 720P。
     通用    未知站点自己嗅探：
             ① 静态解析页面（<video>/<source>/og:video/JSON-LD/JS 里的媒体直链）
             ② 解析不到就用无头 Edge 打开页面，拦截网络响应里的 video/*、m3u8
@@ -42,17 +43,20 @@ yt-dlp）；两边都失败才报错。加 --no-fallback 可关闭，加 --yt-dl
 yt-dlp 既作为独立通道（--as ytdlp），也作为任何失败后的自动兜底。单文件发行版
 H_seftom.pyz 内已打包 yt-dlp；源码运行时会优先用同目录 vendor/yt_dlp，没有就用
 pip 装的那份。
-HLS 若本机有 ffmpeg 会自动封装成 mp4，否则保留 .ts（播放器可直接播放）。
+HLS 一律输出 MP4：有 ffmpeg 用 ffmpeg 转，没有就用内置的纯 Python 转封装
+（解 TS 的 PAT/PMT/PES → 重写 avcC/esds → 标准 MP4），不再留 .ts。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import mmap
 import os
 import re
 import shutil
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -61,9 +65,10 @@ import traceback
 import urllib.parse
 import urllib.request
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
-__version__ = "2.3"
+__version__ = "2.4"
 
 
 def _prog_name() -> str:
@@ -178,10 +183,12 @@ def follow_redirect(url: str, headers: dict | None = None) -> str:
 
 # ============================ 统一下载 ============================
 def download(url: str, out_path: str, headers: dict | None = None,
-             force: bool = False, retries: int = 3, timeout: int = 60) -> str:
+             force: bool = False, retries: int = 3, timeout: int = 60,
+             check_mp4: bool = True, quiet: bool = False) -> str:
     """流式下载 + 进度 + 重试 + ftyp 校验。返回最终文件路径。"""
     if os.path.exists(out_path) and os.path.getsize(out_path) > 0 and not force:
-        print(f"SKIP: 已存在 {out_path}（{fmt_size(os.path.getsize(out_path))}，--force 可覆盖）")
+        if not quiet:
+            print(f"SKIP: 已存在 {out_path}（{fmt_size(os.path.getsize(out_path))}，--force 可覆盖）")
         return out_path
     out_path = unique_path(out_path) if not force else out_path
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
@@ -215,9 +222,10 @@ def download(url: str, out_path: str, headers: dict | None = None,
                 head = f.read(16)
             if size == 0:
                 raise DownloadError("下载内容为空")
-            if b"ftyp" not in head and not out_path.lower().endswith(".m3u8"):
+            if check_mp4 and b"ftyp" not in head and not out_path.lower().endswith(".m3u8"):
                 raise DownloadError(f"文件头异常 {head[:8]!r}，可能不是可播放 MP4")
-            print(f"OK: {out_path} ({fmt_size(size)})")
+            if not quiet:
+                print(f"OK: {out_path} ({fmt_size(size)})")
             return out_path
         except Exception as e:  # noqa: BLE001
             last_err = e
@@ -352,6 +360,161 @@ def bilibili_id(text: str) -> str | None:
     return None
 
 
+# ---- B站登录态：环境变量优先，其次本地配置文件（--bili-login 写入） ----
+CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".h_seftom.json")
+
+
+def load_config() -> dict:
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            return json.load(f) or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(cfg: dict) -> None:
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except OSError as e:
+        print(f"  [!] 保存配置失败：{e}")
+
+
+def bili_sessdata() -> str:
+    """SESSDATA：环境变量 BILI_SESSDATA > 配置文件。"""
+    return (os.environ.get("BILI_SESSDATA", "").strip()
+            or str(load_config().get("bili_sessdata") or "").strip())
+
+
+def bili_nav(sessdata: str) -> dict:
+    """用 SESSDATA 查 nav 接口，确认是否真的登录（isLogin / uname / vipStatus）。"""
+    hdrs = {"User-Agent": BILI_UA, "Referer": "https://www.bilibili.com/"}
+    if sessdata:
+        hdrs["Cookie"] = f"SESSDATA={sessdata}"
+    try:
+        return (http_json("https://api.bilibili.com/x/web-interface/nav", hdrs, timeout=20)
+                .get("data") or {})
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def bili_login(wait: int = 180) -> int:
+    """扫码登录 B站，把 SESSDATA 存到 ~/.h_seftom.json。返回 0 表示成功。"""
+    hdrs = {"User-Agent": BILI_UA, "Referer": "https://www.bilibili.com/"}
+    try:
+        j = http_json("https://passport.bilibili.com/x/passport-login/web/qrcode/generate",
+                      hdrs, timeout=20)
+    except Exception as e:  # noqa: BLE001
+        print(f"ERROR: 获取登录二维码失败：{e}")
+        return 1
+    d = j.get("data") or {}
+    qr_url, key = d.get("url"), d.get("qrcode_key")
+    if not qr_url or not key:
+        print(f"ERROR: 接口返回异常：{j}")
+        return 1
+
+    try:
+        import qrcode
+        qr = qrcode.QRCode(border=1)
+        qr.add_data(qr_url)
+        qr.make(fit=True)
+        qr.print_ascii(invert=True)
+        print("请用「哔哩哔哩」App 扫上方二维码（或用下面链接在浏览器里打开再扫）")
+    except ImportError:
+        print("未安装 qrcode，终端画不了二维码。请在浏览器打开下面链接，用 B站 App 扫码：")
+    print(f"  {qr_url}")
+
+    deadline = time.time() + max(wait, 30)
+    last = None
+    while time.time() < deadline:
+        time.sleep(1.5)
+        try:
+            r = http_get("https://passport.bilibili.com/x/passport-login/web/qrcode/poll"
+                         f"?qrcode_key={key}&source=main-fe-header", hdrs, timeout=20)
+            body = json.loads(r.read().decode("utf-8", "ignore"))
+        except Exception:  # noqa: BLE001
+            continue
+        data = body.get("data") or {}
+        code = data.get("code")
+        if code == 0:
+            sess = ""
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(data.get("url") or "").query)
+            if q.get("SESSDATA"):
+                sess = q["SESSDATA"][0]
+            if not sess:
+                for sc in r.headers.get_all("Set-Cookie") or []:
+                    m = re.search(r"SESSDATA=([^;]+)", sc)
+                    if m:
+                        sess = m.group(1)
+                        break
+            if not sess:
+                print("ERROR: 登录成功但没取到 SESSDATA，请重试")
+                return 1
+            cfg = load_config()
+            cfg["bili_sessdata"] = sess
+            cfg["bili_saved_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            save_config(cfg)
+            print(f"OK: 登录成功，SESSDATA 已保存到 {CONFIG_PATH}")
+            print("    以后下载自动 1080P+，不用再设环境变量。")
+            return 0
+        if code == 86038:
+            print("ERROR: 二维码已过期，请重新运行 --bili-login")
+            return 1
+        if code == 86090 and last != code:
+            print("  已扫码，请在手机上点「确认登录」…")
+        elif code == 86101 and last != code:
+            print("  等待扫码…")
+        last = code
+    print("ERROR: 等待超时，未完成登录")
+    return 1
+def _bili_dash(key: str, cid, title: str, hdrs: dict, out_dir: str,
+               force: bool, qn: int = 120) -> str:
+    """登录后的高清通道：DASH 分别取视频/音频，本地合并成 MP4（不依赖 ffmpeg）。"""
+    pd = http_json(f"https://api.bilibili.com/x/player/playurl?{key}&cid={cid}"
+                   f"&qn={qn}&fnval=16&fourk=1", hdrs).get("data") or {}
+    dash = pd.get("dash") or {}
+    vids = [v for v in (dash.get("video") or []) if v.get("baseUrl") or v.get("base_url")]
+    auds = [a for a in (dash.get("audio") or []) if a.get("baseUrl") or a.get("base_url")]
+    if not vids:
+        raise DownloadError("DASH 没有返回视频流")
+
+    # 优先 H.264（codecid=7），兼容性最好；同编码取画质/码率最高的
+    h264 = [v for v in vids if v.get("codecid") == 7]
+    best = max(h264 or vids, key=lambda v: (v.get("id") or 0, v.get("bandwidth") or 0))
+    besta = (max(auds, key=lambda a: (a.get("id") or 0, a.get("bandwidth") or 0))
+             if auds else None)
+    print(f"  清晰度: {best.get('width') or '?'}x{best.get('height') or '?'}"
+          f"  DASH 音视频分离，下载后本机合并")
+    if best.get("codecid") not in (7, None):
+        print("  [!] 该清晰度只有 HEVC/AV1 编码，个别老播放器可能打不开")
+
+    tmp = tempfile.mkdtemp(prefix="bili_")
+    try:
+        def grab(part, name):
+            urls = [part.get("baseUrl") or part.get("base_url")]
+            urls += list(part.get("backupUrl") or part.get("backup_url") or [])
+            last = None
+            for u in [x for x in urls if x]:
+                try:
+                    return download(u, os.path.join(tmp, name), hdrs, force=True,
+                                    check_mp4=False, quiet=True)
+                except DownloadError as e:  # 备用线路
+                    last = e
+            raise DownloadError(f"{name} 下载失败：{last}")
+
+        vp = grab(best, "video.m4s")
+        ap = grab(besta, "audio.m4s") if besta else None
+        out = os.path.join(out_dir, sanitize(title) + ".mp4")
+        if not force:
+            out = unique_path(out)
+        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+        _merge_mp4_tracks(vp, ap, out)
+        print(f"OK: {out} ({fmt_size(os.path.getsize(out))})")
+        return out
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def bilibili(url: str, out_dir: str, force: bool = False) -> str:
     bid = bilibili_id(url)
     if not bid:
@@ -361,7 +524,39 @@ def bilibili(url: str, out_dir: str, force: bool = False) -> str:
     page_no = int(pm.group(1)) if pm else 1
 
     hdrs = {"User-Agent": BILI_UA, "Referer": "https://www.bilibili.com/"}
-    sessdata = os.environ.get("BILI_SESSDATA", "").strip()
+    sessdata = bili_sessdata()
+    nav: dict = {}
+    if sessdata:
+        nav = bili_nav(sessdata)
+        if not nav.get("isLogin"):
+            print("  [!] 本地 B站登录态已失效，需要重新登录")
+            sessdata = ""
+
+    if not sessdata:
+        print("  登录检测: 未登录（匿名最高 720P）")
+        choice = ""
+        if sys.stdin.isatty():
+            print("  请选择：")
+            print("    1) 扫码登录，下载 1080P 或更高")
+            print("    2) 不登录，直接下载 720P")
+            try:
+                choice = input("  输入 1 或 2（默认 2）: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                choice = "2"
+        if choice == "1":
+            if bili_login() == 0:
+                sessdata = bili_sessdata()
+                nav = bili_nav(sessdata) if sessdata else {}
+            if not sessdata or not nav.get("isLogin"):
+                print("  登录未完成，本次仍按匿名 720P 下载")
+                sessdata = ""
+        else:
+            if sys.stdin.isatty():
+                print("  → 使用匿名 720P（想升级随时运行 --bili-login）")
+    else:
+        who = nav.get("uname") or "已登录账号"
+        print(f"  登录检测: 已登录（{who}），按最高清晰度请求")
+
     if sessdata:
         hdrs["Cookie"] = f"SESSDATA={sessdata}"
 
@@ -382,16 +577,34 @@ def bilibili(url: str, out_dir: str, force: bool = False) -> str:
         if page.get("part"):
             title += f"_{page['part']}"
 
-    # fnval=1 → durl（muxed 单文件），免 ffmpeg；匿名最高 720P
+    # 已登录：优先 DASH 拿 1080P+/4K，本地合并成 MP4（不用 ffmpeg）
+    if sessdata:
+        print(f"  标题: {title}")
+        try:
+            return _bili_dash(key, cid, title, hdrs, out_dir, force)
+        except DownloadError as e:
+            print(f"  [!] 高清通道未成功：{e}")
+            print("  → 退回单文件 MP4 通道")
+
+    # 未登录（或 DASH 失败）：fnval=1 → durl 单文件，匿名 720P
+    qn = 120 if sessdata else 64
     pd = http_json(f"https://api.bilibili.com/x/player/playurl?{key}&cid={cid}"
-                   "&qn=112&fnval=1&fourk=1", hdrs).get("data") or {}
+                   f"&qn={qn}&fnval=1&fourk=1", hdrs).get("data") or {}
     durl = pd.get("durl") or []
     if not durl:
-        hint = "" if sessdata else "（番剧/付费内容需设置 BILI_SESSDATA）"
+        hint = "" if sessdata else "（番剧/付费内容需登录：运行 --bili-login）"
         raise DownloadError(f"未取到视频流{hint}")
 
     accept = pd.get("accept_description") or []
     quality = pd.get("quality")
+    # durl 对 4K 支持不稳定：若 qn=120 反而降级，退回 1080P+ 再要一次
+    if sessdata and (quality or 0) < 112:
+        pd2 = http_json(f"https://api.bilibili.com/x/player/playurl?{key}&cid={cid}"
+                        "&qn=112&fnval=1&fourk=1", hdrs).get("data") or {}
+        if (pd2.get("quality") or 0) > (quality or 0) and pd2.get("durl"):
+            pd, durl = pd2, pd2["durl"]
+            accept = pd.get("accept_description") or []
+            quality = pd2.get("quality")
     qmap = dict(zip(pd.get("accept_quality") or [], accept))
     qname = qmap.get(quality) or (accept[0] if accept else f"qn{quality}")
 
@@ -520,15 +733,53 @@ def _douyin_pick_best(detail: dict) -> tuple[str | None, str, str]:
     return (urls[0] if urls else None), desc, author
 
 
-def douyin(url: str, out_dir: str, force: bool = False) -> str:
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        raise DownloadError("需要 playwright：pip install playwright（复用系统 Edge，无需 install chromium）")
+def _browser_paths() -> list[str]:
+    """系统里常见浏览器路径（channel 启动失败时按路径再试）。"""
+    if os.name == "nt":
+        roots = [os.environ.get("PROGRAMFILES(X86)", r"C://Program Files (x86)"),
+                 os.environ.get("PROGRAMFILES", r"C://Program Files"),
+                 os.environ.get("LOCALAPPDATA", "")]
+        rels = [r"Microsoft\Edge\Application\msedge.exe",
+                r"Google\Chrome\Application\chrome.exe",
+                r"Chromium\Application\chrome.exe"]
+        return [os.path.join(r, x) for r in roots if r for x in rels]
+    if sys.platform == "darwin":
+        return ["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium"]
+    return ["/usr/bin/microsoft-edge", "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
 
-    aid = douyin_id(url)
-    if not aid:
-        raise DownloadError("无法解析抖音作品 ID")
+
+def _launch_browser(p, headless: bool = True):
+    """依次尝试 Edge / Chrome 的 channel、安装路径、Playwright 自带 chromium。"""
+    args = ["--mute-audio", "--autoplay-policy=no-user-gesture-required"]
+    tried = []
+    for ch in ("msedge", "chrome"):
+        try:
+            return p.chromium.launch(channel=ch, headless=headless, args=args)
+        except Exception as e:  # noqa: BLE001
+            tried.append(f"{ch}({type(e).__name__})")
+    for exe in _browser_paths():
+        if not os.path.exists(exe):
+            continue
+        try:
+            return p.chromium.launch(executable_path=exe, headless=headless, args=args)
+        except Exception as e:  # noqa: BLE001
+            tried.append(f"{os.path.basename(exe)}({type(e).__name__})")
+    try:
+        return p.chromium.launch(headless=headless, args=args)
+    except Exception as e:  # noqa: BLE001
+        tried.append(f"chromium({type(e).__name__})")
+    raise DownloadError(
+        "找不到可用浏览器（已尝试 " + "、".join(tried) + "）。"
+        "请安装 Microsoft Edge 或 Chrome，或执行：playwright install chromium")
+
+
+def _douyin_run(aid: str, out_dir: str, force: bool, headless: bool,
+                wait_s: int, guide: bool = False) -> str:
+    """打开抖音视频页抓 detail 响应并下载。headless=False 时用户可自行登录。"""
+    from playwright.sync_api import sync_playwright
 
     found: dict = {}
     media: list[str] = []
@@ -546,30 +797,29 @@ def douyin(url: str, out_dir: str, force: bool = False) -> str:
             pass
 
     with sync_playwright() as p:
-        browser = None
-        for ch in ("msedge", "chrome"):
-            try:
-                browser = p.chromium.launch(channel=ch, headless=True,
-                                            args=["--mute-audio"])
-                break
-            except Exception:  # noqa: BLE001
-                continue
-        if browser is None:
-            try:
-                browser = p.chromium.launch(headless=True, args=["--mute-audio"])
-            except Exception:  # noqa: BLE001
-                raise DownloadError("找不到可用浏览器（Edge/Chrome），或执行 playwright install chromium")
-
+        browser = _launch_browser(p, headless=headless)
         ctx = browser.new_context(locale="zh-CN", user_agent=DOUYIN_UA)
         try:
             page = ctx.new_page()
             page.on("response", on_response)
-            page.goto(f"https://www.douyin.com/video/{aid}",
-                      wait_until="domcontentloaded", timeout=60000)
-            for _ in range(25):
-                if found.get("d"):
+            try:
+                page.goto(f"https://www.douyin.com/video/{aid}",
+                          wait_until="domcontentloaded", timeout=60000)
+            except Exception as e:  # noqa: BLE001
+                raise DownloadError(f"打开视频页失败：{type(e).__name__}")
+            if guide:
+                print("  浏览器已打开：可以登录（扫码/短信），也可以不登录。")
+                print(f"  页面上能正常播放就会自动抓取，最多等 {wait_s} 秒；关掉窗口可提前结束。")
+            deadline = time.time() + wait_s
+            while time.time() < deadline:
+                if found.get("d") or media:
                     break
-                page.wait_for_timeout(1000)
+                try:
+                    if page.is_closed():
+                        break
+                    page.wait_for_timeout(700)
+                except Exception:  # noqa: BLE001
+                    break
 
             detail = found.get("d")
             if detail:
@@ -580,7 +830,7 @@ def douyin(url: str, out_dir: str, force: bool = False) -> str:
             else:
                 vurl, desc = (media[0] if media else None), aid
             if not vurl:
-                raise DownloadError("没抓到视频地址（图文作品暂不支持）")
+                raise DownloadError("没抓到视频地址（可能需要在页面里点一下播放，或该作品是图文）")
 
             out = os.path.join(out_dir, sanitize(desc or aid) + ".mp4")
             if not force:
@@ -588,21 +838,58 @@ def douyin(url: str, out_dir: str, force: bool = False) -> str:
             os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
 
             print("  下载中…")
-            resp = ctx.request.get(vurl, headers={"Referer": "https://www.douyin.com/"},
-                                   timeout=180000)
-            body = resp.body()
+            try:
+                resp = ctx.request.get(vurl, headers={"Referer": "https://www.douyin.com/"},
+                                       timeout=180000)
+                body = resp.body()
+            except Exception as e:  # noqa: BLE001
+                raise DownloadError(f"直链下载失败：{type(e).__name__}")
             with open(out, "wb") as f:
                 f.write(body)
             with open(out, "rb") as f:
                 head = f.read(16)
+            bad = None
             if not body:
-                raise DownloadError("下载内容为空")
-            if b"ftyp" not in head:
-                raise DownloadError(f"文件头异常 {head[:8]!r}，可能不是可播放 MP4")
+                bad = "下载内容为空"
+            elif b"ftyp" not in head:
+                bad = f"文件头异常 {head[:8]!r}，可能不是可播放 MP4"
+            if bad:
+                try:
+                    os.remove(out)
+                except OSError:
+                    pass
+                raise DownloadError(bad)
             print(f"OK: {out} ({fmt_size(len(body))})")
             return out
         finally:
             browser.close()
+
+
+def douyin(url: str, out_dir: str, force: bool = False) -> str:
+    try:
+        import playwright  # noqa: F401
+    except ImportError:
+        raise DownloadError("需要 playwright：pip install playwright（复用系统 Edge，无需 install chromium）")
+
+    aid = douyin_id(url)
+    if not aid:
+        raise DownloadError("无法解析抖音作品 ID")
+
+    try:
+        return _douyin_run(aid, out_dir, force, headless=True, wait_s=30)
+    except Exception as e:  # noqa: BLE001
+        msg = str(e) if isinstance(e, DownloadError) else f"{type(e).__name__}: {e}"
+        print(f"  [!] 自动抓取没成功：{msg}")
+        try:
+            wait = int(os.environ.get("H_SEFTOM_DOUYIN_WAIT", "180") or 180)
+        except ValueError:
+            wait = 180
+        print(f"  → 改用浏览器手动模式：可登录，也可不登录；最多等 {wait} 秒")
+        try:
+            return _douyin_run(aid, out_dir, force, headless=False, wait_s=wait, guide=True)
+        except Exception as e2:  # noqa: BLE001
+            msg2 = str(e2) if isinstance(e2, DownloadError) else f"{type(e2).__name__}: {e2}"
+            raise DownloadError(f"无头模式：{msg}；浏览器手动模式：{msg2}")
 
 
 # ============================ 通用嗅探（未知站点，不求外援） ============================
@@ -738,21 +1025,10 @@ def _browser_sniff(url: str, wait_ms: int = 9000) -> tuple[list[str], str, str]:
             pass
 
     with sync_playwright() as p:
-        browser = None
-        for ch in ("msedge", "chrome"):
-            try:
-                browser = p.chromium.launch(channel=ch, headless=True,
-                                            args=["--mute-audio",
-                                                  "--autoplay-policy=no-user-gesture-required"])
-                break
-            except Exception:  # noqa: BLE001
-                continue
-        if browser is None:
-            try:
-                browser = p.chromium.launch(headless=True,
-                                            args=["--autoplay-policy=no-user-gesture-required"])
-            except Exception:  # noqa: BLE001
-                return [], "", ""
+        try:
+            browser = _launch_browser(p, headless=True)
+        except DownloadError:
+            return [], "", ""
         ctx = browser.new_context(locale="zh-CN", user_agent=UA_DESKTOP)
         try:
             page = ctx.new_page()
@@ -783,18 +1059,898 @@ def _browser_sniff(url: str, wait_ms: int = 9000) -> tuple[list[str], str, str]:
     return hits, cookies, state["title"]
 
 
+# ===================== HLS: TS → MP4 纯 Python 转封装 =====================
+# 不依赖 ffmpeg：解 MPEG-TS（PAT/PMT/PES）→ 取 H.264/AAC → 直接写标准 MP4
+# （ftyp + mdat + moov，sample table 完整，可拖动进度条）。
+
+_MP4_MATRIX = struct.pack(">9i", 0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000)
+
+
+def _mp4_box(typ: bytes, payload: bytes = b"") -> bytes:
+    return struct.pack(">I", 8 + len(payload)) + typ + payload
+
+
+def _mp4_full(typ: bytes, ver: int, flags: int, payload: bytes) -> bytes:
+    return _mp4_box(typ, bytes([ver]) + flags.to_bytes(3, "big") + payload)
+
+
+def _iter_ts_packets(fp):
+    """按 188 字节切包，失步时向后找 0x47 重新对齐。"""
+    buf = b""
+    while True:
+        chunk = fp.read(4 << 20)
+        if not chunk:
+            break
+        buf += chunk
+        off, n = 0, len(buf)
+        while off + 188 <= n:
+            if buf[off] != 0x47:
+                nxt = buf.find(b"\x47", off + 1)
+                if nxt < 0:
+                    off = n
+                    break
+                off = nxt
+                continue
+            yield buf[off:off + 188]
+            off += 188
+        buf = buf[off:]
+
+
+def _ts_pts(b: bytes) -> int:
+    return (((b[0] >> 1) & 0x07) << 30) | (b[1] << 22) | (((b[2] >> 1) & 0x7F) << 15) \
+        | (b[3] << 7) | ((b[4] >> 1) & 0x7F)
+
+
+def _annexb_nals(data: bytes) -> list[tuple[int, bytes]]:
+    """拆 Annex-B 起始码，返回 [(nal_type, nal_bytes)]。"""
+    starts, i = [], 0
+    while True:
+        j = data.find(b"\x00\x00\x01", i)
+        if j < 0:
+            break
+        starts.append(j + 3)
+        i = j + 3
+    out = []
+    for k, s in enumerate(starts):
+        e = starts[k + 1] - 3 if k + 1 < len(starts) else len(data)
+        nal = data[s:e].rstrip(b"\x00")
+        if nal:
+            out.append((nal[0] & 0x1F, nal))
+    return out
+
+
+def _adts_frames(es: bytes):
+    """从 PES 载荷里切 ADTS 帧，产出 (profile, sfi, channels, raw_aac)。"""
+    i = 0
+    while i + 7 <= len(es):
+        if es[i] != 0xFF or (es[i + 1] & 0xF0) != 0xF0:
+            i += 1
+            continue
+        prot_absent = es[i + 1] & 1
+        profile = (es[i + 2] >> 6) & 0x3
+        sfi = (es[i + 2] >> 2) & 0xF
+        chan = ((es[i + 2] & 1) << 2) | ((es[i + 3] >> 6) & 0x3)
+        flen = ((es[i + 3] & 0x3) << 11) | (es[i + 4] << 3) | ((es[i + 5] >> 5) & 0x7)
+        hlen = 7 if prot_absent else 9
+        if flen < hlen or i + flen > len(es):
+            break
+        yield profile, sfi, chan, es[i + hlen:i + flen]
+        i += flen
+
+
+def _demux_ts(path: str, tmpdir: str, require_video: bool = True):
+    """解析 TS，样本边解析边落盘，返回 (tracks, info)。"""
+    tracks: dict = {"video": None, "audio": None}
+    pmt_pid = None
+    streams: dict[int, int] = {}
+    cur: dict[int, bytearray] = {}
+    au = {"pts": None, "dts": None, "chunks": []}
+    info: dict = {}
+    vpath, apath = os.path.join(tmpdir, "v.es"), os.path.join(tmpdir, "a.es")
+    vf = af = None
+
+    def write_video():
+        nonlocal vf
+        nals = _annexb_nals(b"".join(au["chunks"]))
+        keep, sync = [], False
+        for t, nal in nals:
+            if t in (7, 8):  # SPS/PPS 放进 avcC，样本里不再重复
+                info.setdefault("sps" if t == 7 else "pps", nal)
+                continue
+            if t in (9, 12):  # AUD / filler
+                continue
+            keep.append(nal)
+            if t == 5:
+                sync = True
+        if not keep:
+            return
+        data = b"".join(struct.pack(">I", len(n)) + n for n in keep)
+        if vf is None:
+            vf = open(vpath, "wb")
+            tracks["video"] = {"file": vpath, "samples": [], "timescale": 90000}
+        tracks["video"]["samples"].append((len(data), au["pts"], au["dts"], sync))
+        vf.write(data)
+
+    def flush(pid: int, st: int):
+        nonlocal af
+        buf = cur.pop(pid, None)
+        if not buf or len(buf) < 9:
+            return
+        d = bytes(buf)
+        if d[:3] != b"\x00\x00\x01":
+            return
+        flags, hlen = d[7], d[8]
+        plen = (d[4] << 8) | d[5]
+        pts = dts = None
+        if flags & 0x80 and len(d) >= 14:
+            pts = _ts_pts(d[9:14])
+        if flags & 0x40 and len(d) >= 19:
+            dts = _ts_pts(d[14:19])
+        es = d[9 + hlen:6 + plen if plen else len(d)]
+        if st == 0x1B:  # H.264
+            if pts is not None:  # 新的一帧（大帧拆成多个 PES 时后续 PES 无 PTS）
+                if au["chunks"]:
+                    write_video()
+                au.update(pts=pts, dts=dts if dts is not None else pts, chunks=[es])
+            elif au["chunks"]:
+                au["chunks"].append(es)
+        elif st == 0x0F:  # AAC ADTS
+            for prof, sfi, chan, raw in _adts_frames(es):
+                info.setdefault("aac", (prof, sfi, chan))
+                if af is None:
+                    af = open(apath, "wb")
+                    tracks["audio"] = {"file": apath, "sizes": [], "samples": []}
+                tracks["audio"]["sizes"].append(len(raw))
+                af.write(raw)
+
+    with open(path, "rb") as fp:
+        for pkt in _iter_ts_packets(fp):
+            pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
+            pusi = pkt[1] & 0x40
+            afc = (pkt[3] >> 4) & 0x3
+            off = 4
+            if afc in (2, 3):
+                off = 5 + pkt[4]
+            if afc in (0, 2) or off >= 188:
+                continue
+            payload = pkt[off:]
+
+            if pid == 0 and pusi and payload:  # PAT
+                p = payload[1 + payload[0]:]
+                if len(p) >= 8 and p[0] == 0x00:
+                    slen = ((p[1] & 0x0F) << 8) | p[2]
+                    end = min(3 + slen - 4, len(p))
+                    i = 8
+                    while i + 4 <= end:
+                        if ((p[i] << 8) | p[i + 1]) != 0:
+                            pmt_pid = ((p[i + 2] & 0x1F) << 8) | p[i + 3]
+                            break
+                        i += 4
+                continue
+
+            if pid == pmt_pid and pusi and payload:  # PMT
+                p = payload[1 + payload[0]:]
+                if len(p) >= 12 and p[0] == 0x02:
+                    slen = ((p[1] & 0x0F) << 8) | p[2]
+                    pil = ((p[10] & 0x0F) << 8) | p[11]
+                    i, end = 12 + pil, min(3 + slen - 4, len(p))
+                    while i + 5 <= end:
+                        st = p[i]
+                        ep = ((p[i + 1] & 0x1F) << 8) | p[i + 2]
+                        esil = ((p[i + 3] & 0x0F) << 8) | p[i + 4]
+                        if st in (0x1B, 0x0F):
+                            streams[ep] = st
+                        elif st == 0x24:
+                            raise ValueError("HEVC(H.265) 暂不支持自动转封装")
+                        i += 5 + esil
+                continue
+
+            st = streams.get(pid)
+            if st is None:
+                continue
+            if pusi:
+                flush(pid, st)
+                cur[pid] = bytearray()
+            cur.setdefault(pid, bytearray()).extend(payload)
+
+    for pid, st in list(streams.items()):
+        flush(pid, st)
+    if au["chunks"]:
+        write_video()
+    for f in (vf, af):
+        if f:
+            f.close()
+
+    v = tracks["video"]
+    if require_video:
+        if not v or not v["samples"]:
+            raise ValueError("没有解析到 H.264 视频轨")
+        if "sps" not in info or "pps" not in info:
+            raise ValueError("没有解析到 SPS/PPS")
+    return tracks, info
+
+
+class _BitReader:
+    def __init__(self, b: bytes):
+        self.b, self.p = b, 0
+
+    def u(self, n: int) -> int:
+        v = 0
+        for _ in range(n):
+            v = (v << 1) | ((self.b[self.p >> 3] >> (7 - (self.p & 7))) & 1)
+            self.p += 1
+        return v
+
+    def ue(self) -> int:
+        z = 0
+        while self.u(1) == 0:
+            z += 1
+            if z > 31:
+                raise ValueError("SPS 解析失败")
+        return (1 << z) - 1 + (self.u(z) if z else 0)
+
+    def se(self) -> int:
+        k = self.ue()
+        return (k + 1) // 2 if k & 1 else -(k // 2)
+
+
+def _sps_dimensions(sps: bytes) -> tuple[int, int]:
+    """从 SPS 里读宽高（含裁剪），失败返回 (0, 0)。"""
+    try:
+        b, i, out = sps[1:], 0, bytearray()
+        while i < len(b):
+            if i + 2 < len(b) and b[i] == 0 and b[i + 1] == 0 and b[i + 2] == 3:
+                out += b[i:i + 2]
+                i += 3
+            else:
+                out.append(b[i])
+                i += 1
+        br = _BitReader(bytes(out))
+        profile = br.u(8)
+        br.u(8)
+        br.u(8)
+        br.ue()
+        chroma = 1
+        if profile in (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135):
+            chroma = br.ue()
+            if chroma == 3:
+                br.u(1)
+            br.ue()
+            br.ue()
+            br.u(1)
+            if br.u(1):
+                for k in range(8 if chroma != 3 else 12):
+                    if br.u(1):
+                        last = nxt = 8
+                        for _ in range(16 if k < 6 else 64):
+                            if nxt:
+                                nxt = (last + br.se() + 256) % 256
+                            last = nxt or last
+        br.ue()
+        poc = br.ue()
+        if poc == 0:
+            br.ue()
+        elif poc == 1:
+            br.u(1)
+            br.se()
+            br.se()
+            for _ in range(br.ue()):
+                br.se()
+        br.ue()
+        br.u(1)
+        w_mbs, h_map = br.ue() + 1, br.ue() + 1
+        frame_only = br.u(1)
+        if not frame_only:
+            br.u(1)
+        br.u(1)
+        cl = cr = ct = cb = 0
+        if br.u(1):
+            cl, cr, ct, cb = br.ue(), br.ue(), br.ue(), br.ue()
+        sub_w = 1 if chroma in (0, 3) else 2
+        sub_h = 2 if chroma == 1 else 1
+        return (max(w_mbs * 16 - (cl + cr) * sub_w, 0),
+                max((2 - frame_only) * h_map * 16 - (ct + cb) * sub_h * (2 - frame_only), 0))
+    except Exception:  # noqa: BLE001
+        return 0, 0
+
+
+def _avcc_box(sps: bytes, pps: bytes) -> bytes:
+    return _mp4_box(b"avcC", bytes([1, sps[1], sps[2], sps[3], 0xFF, 0xE1])
+                    + struct.pack(">H", len(sps)) + sps
+                    + b"\x01" + struct.pack(">H", len(pps)) + pps)
+
+
+def _desc(tag: int, payload: bytes) -> bytes:
+    n = len(payload)
+    if n < 128:
+        return bytes([tag, n]) + payload
+    return bytes([tag, 0x80 | (n >> 7), n & 0x7F]) + payload
+
+
+def _esds_box(profile: int, sfi: int, chan: int) -> bytes:
+    asc = bytes([((profile + 1) << 3) | (sfi >> 1), ((sfi & 1) << 7) | (chan << 3)])
+    dcd = _desc(4, bytes([0x40, 0x15]) + b"\x00\x00\x00" + b"\x00\x01\xf4\x00" * 2
+                + _desc(5, asc))
+    return _mp4_full(b"esds", 0, 0, _desc(3, b"\x00\x01\x00" + dcd + _desc(6, b"\x02")))
+
+
+def _stts_box(durs: list[int]) -> bytes:
+    ents: list[list[int]] = []
+    for d in durs:
+        if ents and ents[-1][1] == d:
+            ents[-1][0] += 1
+        else:
+            ents.append([1, d])
+    body = struct.pack(">I", len(ents)) + b"".join(struct.pack(">II", c, d) for c, d in ents)
+    return _mp4_full(b"stts", 0, 0, body)
+
+
+def _ctts_box(offs: list[int]) -> bytes:
+    ents: list[list[int]] = []
+    for o in offs:
+        if ents and ents[-1][1] == o:
+            ents[-1][0] += 1
+        else:
+            ents.append([1, o])
+    body = struct.pack(">I", len(ents)) + b"".join(struct.pack(">Ii", c, o) for c, o in ents)
+    return _mp4_full(b"ctts", 1, 0, body)
+
+
+def _stbl_box(entry: bytes, sizes: list[int], durs: list[int], cts: list[int],
+              sync: list[bool], chunk_off: int) -> bytes:
+    n = len(sizes)
+    stsd = _mp4_full(b"stsd", 0, 0, struct.pack(">I", 1) + entry)
+    stsc = _mp4_full(b"stsc", 0, 0, struct.pack(">I", 1) + struct.pack(">III", 1, n, 1))
+    stsz = _mp4_full(b"stsz", 0, 0, struct.pack(">II", 0, n)
+                     + b"".join(struct.pack(">I", s) for s in sizes))
+    stco = _mp4_full(b"stco", 0, 0, struct.pack(">I", 1) + struct.pack(">I", chunk_off))
+    body = stsd + _stts_box(durs)
+    if any(cts):
+        body += _ctts_box(cts)
+    if not all(sync):
+        body += _mp4_full(b"stss", 0, 0, struct.pack(">I", sum(sync))
+                          + b"".join(struct.pack(">I", i + 1) for i, s in enumerate(sync) if s))
+    body += stsc + stsz + stco
+    return _mp4_box(b"stbl", body)
+
+
+def _trak_box(track_id: int, kind: bytes, timescale: int, duration: int, entry: bytes,
+              sizes: list[int], durs: list[int], cts: list[int], sync: list[bool],
+              chunk_off: int, width: int = 0, height: int = 0, volume: int = 0) -> bytes:
+    dur_mv = duration * 1000 // max(timescale, 1)
+    tkhd = _mp4_full(b"tkhd", 0, 3, struct.pack(">IIIII", 0, 0, track_id, 0, dur_mv)
+                     + b"\x00" * 8 + struct.pack(">HHHH", 0, 0, volume, 0) + _MP4_MATRIX
+                     + struct.pack(">II", width << 16, height << 16))
+    mdhd = _mp4_full(b"mdhd", 0, 0, struct.pack(">IIII", 0, 0, timescale, duration)
+                     + struct.pack(">HH", 0x55C4, 0))
+    hdlr = _mp4_full(b"hdlr", 0, 0, struct.pack(">I", 0) + kind + b"\x00" * 12
+                     + (b"VideoHandler" if kind == b"vide" else b"SoundHandler") + b"\x00")
+    head = (_mp4_full(b"vmhd", 0, 1, b"\x00" * 8) if kind == b"vide"
+            else _mp4_full(b"smhd", 0, 0, b"\x00" * 4))
+    dinf = _mp4_box(b"dinf", _mp4_full(b"dref", 0, 0, struct.pack(">I", 1)
+                                       + _mp4_full(b"url ", 0, 1, b"")))
+    minf = _mp4_box(b"minf", head + dinf
+                    + _stbl_box(entry, sizes, durs, cts, sync, chunk_off))
+    return _mp4_box(b"trak", tkhd + _mp4_box(b"mdia", mdhd + hdlr + minf))
+
+
+def _ts_audio_to_mp4(ts_path: str, mp4_path: str) -> str:
+    """只有音频的 TS（独立音轨）→ M4A/MP4。"""
+    tmpdir = mp4_path + ".tmpa"
+    os.makedirs(tmpdir, exist_ok=True)
+    try:
+        tracks, info = _demux_ts(ts_path, tmpdir, require_video=False)
+        a = tracks.get("audio")
+        if not a or "aac" not in info or not a["sizes"]:
+            raise ValueError("TS 里没有 AAC 音轨")
+        prof, sfi, chan = info["aac"]
+        rate = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+                16000, 12000, 11025, 8000, 7350][sfi]
+        entry = _mp4_box(b"mp4a", b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 8
+                         + struct.pack(">HHHH", chan, 16, 0, 0)
+                         + struct.pack(">I", rate << 16) + _esds_box(prof, sfi, chan))
+        samples, off = [], 0
+        for sz in a["sizes"]:
+            samples.append((off, sz, 1024, 0, True))
+            off += sz
+        track = {"kind": b"soun", "timescale": rate, "duration": 1024 * len(samples),
+                 "entry": entry, "width": 0, "height": 0,
+                 "samples": samples, "bytes": off}
+        return _write_mp4([(a["file"], track)], mp4_path)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _remux_ts_to_mp4(ts_path: str, mp4_path: str) -> str:
+    """把 TS 文件转成同内容的 MP4。失败抛异常（调用方保留 .ts）。"""
+    tmpdir = mp4_path + ".tmpd"
+    os.makedirs(tmpdir, exist_ok=True)
+    try:
+        tracks, info = _demux_ts(ts_path, tmpdir)
+        v = tracks["video"]
+        vdts = [s[2] for s in v["samples"]]
+        base = min(vdts)
+        vdts = [d - base for d in vdts]
+        deltas = [b - a for a, b in zip(vdts, vdts[1:]) if 0 < b - a <= 180000]
+        default = Counter(deltas).most_common(1)[0][0] if deltas else 3000
+        vdurs = [b - a if 0 < b - a <= 180000 else default for a, b in zip(vdts, vdts[1:])]
+        vdurs.append(default)
+        vcts = [s[1] - s[2] for s in v["samples"]]
+        vsizes = [s[0] for s in v["samples"]]
+        vsync = [s[3] for s in v["samples"]]
+        w, h = _sps_dimensions(info["sps"]) if "sps" in info else (0, 0)
+        ventry = _mp4_box(b"avc1", b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 16
+                          + struct.pack(">HH", w, h) + struct.pack(">II", 0x480000, 0x480000)
+                          + b"\x00" * 4 + struct.pack(">H", 1) + b"\x00" * 32
+                          + struct.pack(">HH", 0x18, 0xFFFF)
+                          + _avcc_box(info["sps"], info["pps"]))
+        vdur = sum(vdurs)
+
+        a = tracks.get("audio")
+        adur = arate = 0
+        aentry = b""
+        asizes: list[int] = []
+        if a and a["sizes"] and "aac" in info:
+            prof, sfi, chan = info["aac"]
+            arate = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+                     16000, 12000, 11025, 8000, 7350][sfi]
+            asizes = a["sizes"]
+            adur = 1024 * len(asizes)
+            aentry = _mp4_box(b"mp4a", b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 8
+                              + struct.pack(">HHHH", chan, 16, 0, 0)
+                              + struct.pack(">I", arate << 16) + _esds_box(prof, sfi, chan))
+
+        ftyp = _mp4_box(b"ftyp", b"isom" + struct.pack(">I", 0x200) + b"isomiso2avc1mp41")
+        total = sum(vsizes) + sum(asizes)
+
+        def build_moov(off_v: int, off_a: int) -> bytes:
+            traks = [_trak_box(1, b"vide", 90000, vdur, ventry, vsizes, vdurs, vcts, vsync,
+                               off_v, w, h)]
+            if aentry:
+                traks.append(_trak_box(2, b"soun", arate, adur, aentry, asizes,
+                                       [1024] * len(asizes), [0] * len(asizes),
+                                       [True] * len(asizes), off_a))
+            movie_dur = max(vdur * 1000 // 90000, adur * 1000 // arate if arate else 0)
+            mvhd = _mp4_full(b"mvhd", 0, 0, struct.pack(">IIII", 0, 0, 1000, movie_dur)
+                             + struct.pack(">I", 0x10000) + struct.pack(">H", 0x100)
+                             + b"\x00\x00" + b"\x00" * 8 + _MP4_MATRIX + b"\x00" * 24
+                             + struct.pack(">I", 3))
+            return _mp4_box(b"moov", mvhd + b"".join(traks))
+
+        # faststart：moov 放到 mdat 前面（stco 偏移随之重算），双击/边下边播都更省心
+        probe = build_moov(0, 0)
+        v_off = len(ftyp) + len(probe) + 8
+        a_off = v_off + sum(vsizes)
+        moov = build_moov(v_off, a_off)
+        faststart = len(moov) == len(probe)
+        if not faststart:  # 理论不会发生；退回 moov 置尾
+            v_off = len(ftyp) + 8
+            a_off = v_off + sum(vsizes)
+            moov = build_moov(v_off, a_off)
+
+        with open(mp4_path, "wb") as out:
+            out.write(ftyp)
+            if faststart:
+                out.write(moov)
+            out.write(struct.pack(">I", 8 + total) + b"mdat")
+            for t in (v, a if aentry else None):
+                if not t:
+                    continue
+                with open(t["file"], "rb") as fi:
+                    while True:
+                        chunk = fi.read(1 << 22)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+            if not faststart:
+                out.write(moov)
+        if os.path.getsize(mp4_path) <= total:
+            raise ValueError("转封装结果异常")
+        return mp4_path
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# ===================== MP4 轨道合并（B站 DASH：视频+音频 → 单文件） =====================
+def _mp4_iter(buf, start: int, end: int):
+    """遍历 [start,end) 内的 box，产出 (type, payload_start, payload_end, box_start, box_end)。"""
+    i = start
+    while i + 8 <= end:
+        size = int.from_bytes(buf[i:i + 4], "big")
+        typ = bytes(buf[i + 4:i + 8])
+        hdr = 8
+        if size == 1:
+            if i + 16 > end:
+                break
+            size = int.from_bytes(buf[i + 8:i + 16], "big")
+            hdr = 16
+        elif size == 0:
+            size = end - i
+        if size < hdr or i + size > end:
+            break
+        yield typ, i + hdr, i + size, i, i + size
+        i += size
+
+
+def _mp4_path(buf, start: int, end: int, names: list[bytes]):
+    """按层级找 box，返回 (payload_start, payload_end)。"""
+    for name in names:
+        nxt = None
+        for typ, ps, pe, _bs, _be in _mp4_iter(buf, start, end):
+            if typ == name:
+                nxt = (ps, pe)
+                break
+        if not nxt:
+            return None
+        start, end = nxt
+    return start, end
+
+
+def _mp4_mdhd(buf, s: int, e: int) -> tuple[int, int]:
+    if buf[s] == 1:
+        return (int.from_bytes(buf[s + 20:s + 24], "big"),
+                int.from_bytes(buf[s + 24:s + 32], "big"))
+    return (int.from_bytes(buf[s + 12:s + 16], "big"),
+            int.from_bytes(buf[s + 16:s + 20], "big"))
+
+
+def _mp4_stsd(buf, s: int, e: int):
+    for typ, ps, pe, bs, be in _mp4_iter(buf, s + 8, e):
+        w = h = 0
+        if typ in (b"avc1", b"avc3", b"hvc1", b"hev1"):
+            w = int.from_bytes(buf[bs + 32:bs + 34], "big")
+            h = int.from_bytes(buf[bs + 34:bs + 36], "big")
+        return bytes(buf[bs:be]), w, h
+    raise ValueError("stsd 里没有样本描述")
+
+
+def _mp4_tkhd_id(buf, s: int, e: int) -> int:
+    base = s + 20 if buf[s] == 1 else s + 12
+    return int.from_bytes(buf[base:base + 4], "big")
+
+
+def _mp4_fragments(buf, start: int, end: int, track_id: int) -> list[dict]:
+    """展开 fMP4 的 moof/traf/trun，得到 [{tfdt, samples:[(offset,size,dur,cts,key)]}]。"""
+    frags = []
+    for typ, ps, pe, bs, _be in _mp4_iter(buf, start, end):
+        if typ != b"moof":
+            continue
+        for t2, ps2, pe2, _bs2, _be2 in _mp4_iter(buf, ps, pe):
+            if t2 != b"traf":
+                continue
+            tfhd = _mp4_path(buf, ps2, pe2, [b"tfhd"])
+            if not tfhd:
+                continue
+            tf = int.from_bytes(buf[tfhd[0] + 1:tfhd[0] + 4], "big")
+            tid = int.from_bytes(buf[tfhd[0] + 4:tfhd[0] + 8], "big")
+            if tid != track_id:
+                continue
+            q = tfhd[0] + 8
+            base_off = None
+            if tf & 0x01:
+                base_off = int.from_bytes(buf[q:q + 8], "big")
+                q += 8
+            if tf & 0x02:
+                q += 4
+            d_dur = d_size = d_flags = None
+            if tf & 0x08:
+                d_dur = int.from_bytes(buf[q:q + 4], "big")
+                q += 4
+            if tf & 0x10:
+                d_size = int.from_bytes(buf[q:q + 4], "big")
+                q += 4
+            if tf & 0x20:
+                d_flags = int.from_bytes(buf[q:q + 4], "big")
+                q += 4
+            base = base_off if base_off is not None else bs
+            samples: list[tuple] = []
+            tfdt_box = _mp4_path(buf, ps2, pe2, [b"tfdt"])
+            tfdt = 0
+            if tfdt_box:
+                tfdt = int.from_bytes(buf[tfdt_box[0] + 4:tfdt_box[0] + (12 if buf[tfdt_box[0]] == 1 else 8)], "big")
+            for t3, ps3, _pe3, _bs3, _be3 in _mp4_iter(buf, ps2, pe2):
+                if t3 != b"trun":
+                    continue
+                tr = int.from_bytes(buf[ps3 + 1:ps3 + 4], "big")
+                cnt = int.from_bytes(buf[ps3 + 4:ps3 + 8], "big")
+                r = ps3 + 8
+                doff = 0
+                if tr & 0x01:
+                    doff = int.from_bytes(buf[r:r + 4], "big", signed=True)
+                    r += 4
+                first_flags = None
+                if tr & 0x04:
+                    first_flags = int.from_bytes(buf[r:r + 4], "big")
+                    r += 4
+                off = base + doff
+                for i in range(cnt):
+                    dur, sz, fl, cts = d_dur, d_size, d_flags, 0
+                    if tr & 0x100:
+                        dur = int.from_bytes(buf[r:r + 4], "big")
+                        r += 4
+                    if tr & 0x200:
+                        sz = int.from_bytes(buf[r:r + 4], "big")
+                        r += 4
+                    if tr & 0x400:
+                        fl = int.from_bytes(buf[r:r + 4], "big")
+                        r += 4
+                    if tr & 0x800:
+                        cts = int.from_bytes(buf[r:r + 4], "big", signed=buf[ps3] == 1)
+                        r += 4
+                    if i == 0 and first_flags is not None:
+                        fl = first_flags
+                    sz = sz or 0
+                    samples.append((off, sz, dur or 0, cts, not ((fl or 0) & 0x10000)))
+                    off += sz
+            if samples:
+                frags.append({"tfdt": tfdt, "samples": samples})
+    return frags
+
+
+def _fix_frag_durations(frags: list[dict], fallback_total: int = 0) -> list[tuple]:
+    """用 tfdt 差值补全每段总时长；段内按固定帧长/等分拆到每个样本。"""
+    out = []
+    prev_base = 0
+    for i, fr in enumerate(frags):
+        samples = fr["samples"]
+        n = len(samples)
+        total = 0
+        if i + 1 < len(frags) and frags[i + 1]["tfdt"] > fr["tfdt"]:
+            total = frags[i + 1]["tfdt"] - fr["tfdt"]
+        elif any(x[2] for x in samples):
+            total = sum(x[2] for x in samples)
+
+        have = [x[2] for x in samples if x[2] > 0]
+        if len(have) == n:
+            base = sorted(have)[n // 2]
+        elif total:
+            base = max(total // n, 1)
+        else:
+            base = prev_base or (fallback_total // n if fallback_total and n else 0)
+        if not total:
+            total = base * n
+        if not total:
+            out.extend(samples)
+            continue
+        durs = [base] * n
+        rest = total - base * n
+        if rest:
+            durs[-1] += rest
+        if durs[-1] <= 0:
+            durs = [total // n] * n
+            durs[-1] += total - sum(durs)
+        prev_base = base
+        for x, d in zip(samples, durs):
+            out.append((x[0], x[1], d, x[3], x[4]))
+    return out
+
+
+def _mp4_read_tracks(path: str) -> list[dict]:
+    """读 MP4 的 moov，把每条轨道的样本表展开成 [(offset,size,dur,cts,key)]。"""
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            moov = _mp4_path(mm, 0, size, [b"moov"])
+            if not moov:
+                raise ValueError("MP4 缺少 moov")
+            tracks = []
+            for typ, ps, pe, _bs, _be in _mp4_iter(mm, *moov):
+                if typ != b"trak":
+                    continue
+                mdia = _mp4_path(mm, ps, pe, [b"mdia"])
+                if not mdia:
+                    continue
+                mdhd = _mp4_path(mm, mdia[0], mdia[1], [b"mdhd"])
+                hdlr = _mp4_path(mm, mdia[0], mdia[1], [b"hdlr"])
+                stbl = _mp4_path(mm, mdia[0], mdia[1], [b"minf", b"stbl"])
+                if not (mdhd and hdlr and stbl):
+                    continue
+                kind = bytes(mm[hdlr[0] + 8:hdlr[0] + 12])
+                tkhd = _mp4_path(mm, ps, pe, [b"tkhd"])
+                track_id = _mp4_tkhd_id(mm, *tkhd) if tkhd else 0
+                timescale, duration = _mp4_mdhd(mm, *mdhd)
+                stsd = _mp4_path(mm, stbl[0], stbl[1], [b"stsd"])
+                if not stsd:
+                    continue
+                entry, w, h = _mp4_stsd(mm, *stsd)
+
+                stsz = _mp4_path(mm, stbl[0], stbl[1], [b"stsz"])
+                stts = _mp4_path(mm, stbl[0], stbl[1], [b"stts"])
+                ctts = _mp4_path(mm, stbl[0], stbl[1], [b"ctts"])
+                stss = _mp4_path(mm, stbl[0], stbl[1], [b"stss"])
+                stsc = _mp4_path(mm, stbl[0], stbl[1], [b"stsc"])
+                stco = _mp4_path(mm, stbl[0], stbl[1], [b"stco"])
+                co64 = _mp4_path(mm, stbl[0], stbl[1], [b"co64"])
+                if not (stsz and stts and stsc and (stco or co64)):
+                    continue
+
+                const = int.from_bytes(mm[stsz[0] + 4:stsz[0] + 8], "big")
+                n = int.from_bytes(mm[stsz[0] + 8:stsz[0] + 12], "big")
+                if const:
+                    sizes = [const] * n
+                else:
+                    base = stsz[0] + 12
+                    sizes = [int.from_bytes(mm[base + 4 * i:base + 4 * i + 4], "big")
+                             for i in range(n)]
+
+                durs = []
+                cnt = int.from_bytes(mm[stts[0] + 4:stts[0] + 8], "big")
+                for i in range(cnt):
+                    c, d = (int.from_bytes(mm[stts[0] + 8 + 8 * i:stts[0] + 12 + 8 * i], "big"),
+                            int.from_bytes(mm[stts[0] + 12 + 8 * i:stts[0] + 16 + 8 * i], "big"))
+                    durs.extend([d] * c)
+                if len(durs) < n:
+                    durs.extend([durs[-1] if durs else 0] * (n - len(durs)))
+
+                cts = [0] * n
+                if ctts:
+                    cbase, signed = ctts[0] + 8, mm[ctts[0]] == 1
+                    k = 0
+                    for i in range(int.from_bytes(mm[ctts[0] + 4:ctts[0] + 8], "big")):
+                        c = int.from_bytes(mm[cbase + 8 * i:cbase + 8 * i + 4], "big")
+                        o = int.from_bytes(mm[cbase + 8 * i + 4:cbase + 8 * i + 8],
+                                           "big", signed=signed)
+                        for _ in range(c):
+                            if k < n:
+                                cts[k] = o
+                            k += 1
+
+                sync = set()
+                if stss:
+                    for i in range(int.from_bytes(mm[stss[0] + 4:stss[0] + 8], "big")):
+                        sync.add(int.from_bytes(mm[stss[0] + 8 + 4 * i:stss[0] + 12 + 4 * i], "big"))
+
+                chunks = []
+                if stco:
+                    for i in range(int.from_bytes(mm[stco[0] + 4:stco[0] + 8], "big")):
+                        chunks.append(int.from_bytes(mm[stco[0] + 8 + 4 * i:stco[0] + 12 + 4 * i],
+                                                     "big"))
+                else:
+                    for i in range(int.from_bytes(mm[co64[0] + 4:co64[0] + 8], "big")):
+                        chunks.append(int.from_bytes(mm[co64[0] + 8 + 8 * i:co64[0] + 16 + 8 * i],
+                                                     "big"))
+
+                stsc_entries = []
+                for i in range(int.from_bytes(mm[stsc[0] + 4:stsc[0] + 8], "big")):
+                    b = stsc[0] + 8 + 12 * i
+                    stsc_entries.append((int.from_bytes(mm[b:b + 4], "big"),
+                                         int.from_bytes(mm[b + 4:b + 8], "big")))
+
+                samples, pos = [], 0
+                si = 0
+                for ci, off in enumerate(chunks, 1):
+                    while si + 1 < len(stsc_entries) and stsc_entries[si + 1][0] <= ci:
+                        si += 1
+                    spc = stsc_entries[si][1] if stsc_entries else n
+                    for _ in range(spc):
+                        if pos >= n:
+                            break
+                        samples.append((off, sizes[pos], durs[pos], cts[pos],
+                                        (not sync) or (pos + 1) in sync))
+                        off += sizes[pos]
+                        pos += 1
+                if not samples and track_id:
+                    # fMP4（B站 DASH 的 m4s）：样本在 moof/trun 里
+                    frags = _mp4_fragments(mm, 0, size, track_id)
+                    if frags:
+                        samples = _fix_frag_durations(frags, duration)
+                        duration = sum(x[2] for x in samples)
+                if not samples:
+                    continue
+                tracks.append({"kind": kind, "timescale": timescale, "duration": duration,
+                               "entry": entry, "width": w, "height": h,
+                               "samples": samples,
+                               "bytes": sum(x[1] for x in samples)})
+            return tracks
+        finally:
+            mm.close()
+
+
+def _write_mp4(tracks: list[tuple[str, dict]], out_path: str) -> str:
+    """把 [(源文件, 轨道)] 写成标准 MP4（faststart）。"""
+    if not tracks:
+        raise ValueError("没有可写入的轨道")
+    ftyp = _mp4_box(b"ftyp", b"isom" + struct.pack(">I", 0x200) + b"isomiso2avc1mp41")
+    total = sum(t["bytes"] for _p, t in tracks)
+
+    def build(offs: list[int]) -> bytes:
+        traks = []
+        for i, ((_p, t), off) in enumerate(zip(tracks, offs), 1):
+            kind = b"vide" if t["kind"] == b"vide" else b"soun"
+            traks.append(_trak_box(
+                i, kind, t["timescale"], t["duration"], t["entry"],
+                [x[1] for x in t["samples"]], [x[2] for x in t["samples"]],
+                [x[3] for x in t["samples"]], [x[4] for x in t["samples"]],
+                off, t["width"], t["height"], volume=0x100 if kind == b"soun" else 0))
+        movie_dur = max(t["duration"] * 1000 // max(t["timescale"], 1) for _p, t in tracks)
+        mvhd = _mp4_full(b"mvhd", 0, 0, struct.pack(">IIII", 0, 0, 1000, movie_dur)
+                         + struct.pack(">I", 0x10000) + struct.pack(">H", 0x100) + b"\x00\x00"
+                         + b"\x00" * 8 + _MP4_MATRIX + b"\x00" * 24 + struct.pack(">I", len(tracks) + 1))
+        return _mp4_box(b"moov", mvhd + b"".join(traks))
+
+    probe = build([0] * len(tracks))
+    offs, cur = [], len(ftyp) + len(probe) + 8
+    for _p, t in tracks:
+        offs.append(cur)
+        cur += t["bytes"]
+    moov = build(offs)
+    faststart = len(moov) == len(probe)
+    if not faststart:
+        offs, cur = [], len(ftyp) + 8
+        for _p, t in tracks:
+            offs.append(cur)
+            cur += t["bytes"]
+        moov = build(offs)
+
+    with open(out_path, "wb") as out:
+        out.write(ftyp)
+        if faststart:
+            out.write(moov)
+        out.write(struct.pack(">I", 8 + total) + b"mdat")
+        for path, t in tracks:
+            with open(path, "rb") as fi:
+                mm = mmap.mmap(fi.fileno(), 0, access=mmap.ACCESS_READ)
+                try:
+                    for off, sz, _d, _c, _k in t["samples"]:
+                        out.write(mm[off:off + sz])
+                finally:
+                    mm.close()
+        if not faststart:
+            out.write(moov)
+    if os.path.getsize(out_path) <= total:
+        raise ValueError("合并结果异常")
+    return out_path
+
+
+def _merge_mp4_tracks(video_path: str, audio_path: str | None, out_path: str) -> str:
+    """把 DASH 的视频 m4s + 音频 m4s 合成一个标准 MP4（无需 ffmpeg）。"""
+    v = next((t for t in _mp4_read_tracks(video_path) if t["kind"] == b"vide"), None)
+    if not v:
+        raise ValueError("视频轨里没有 vide 轨")
+    items = [(video_path, v)]
+    if audio_path:
+        a = next((t for t in _mp4_read_tracks(audio_path) if t["kind"] == b"soun"), None)
+        if a:
+            items.append((audio_path, a))
+    return _write_mp4(items, out_path)
+
+
+def _remux_mp4_file(src: str, out_path: str) -> str:
+    """fMP4（moof 分片）→ 标准 MP4，音视频轨一起保留。"""
+    tracks = _mp4_read_tracks(src)
+    video = [t for t in tracks if t["kind"] == b"vide"]
+    audio = [t for t in tracks if t["kind"] == b"soun"]
+    items = [(src, t) for t in video[:1] + audio[:1]]
+    if not items:
+        raise ValueError("文件里没有可用的音视频轨")
+    return _write_mp4(items, out_path)
+
+
 def _hls_text(url: str, headers: dict) -> str:
     return http_get(url, headers, timeout=25).read().decode("utf-8", "ignore")
 
 
 def hls_download(url: str, out_path: str, headers: dict, force: bool = False) -> str:
-    """下载 HLS：master 选最高码率 → 分片并发下载（AES-128 解密）→ 拼接。
+    """下载 HLS：master 选最高码率 → 分片并发下载（AES-128 解密）→ 拼成 MP4。
 
-    本机有 ffmpeg 就封装成 mp4，否则保留 .ts。
+    有 ffmpeg 用 ffmpeg 转封装，没有就用内置纯 Python 引擎；支持独立音频轨合并。
     """
     txt = _hls_text(url, headers)
     if "#EXTM3U" not in txt:
         raise DownloadError("m3u8 内容无效")
+
+    audio_url = None
+    if "#EXT-X-MEDIA" in txt:  # 独立音频轨（常见于大站的多码率流）
+        for ln in (x.strip() for x in txt.splitlines()):
+            if ln.startswith("#EXT-X-MEDIA") and "TYPE=AUDIO" in ln:
+                um = re.search(r'URI="([^"]+)"', ln)
+                if not um:
+                    continue
+                if audio_url is None or "DEFAULT=YES" in ln:
+                    audio_url = urllib.parse.urljoin(url, um.group(1))
+                if "DEFAULT=YES" in ln:
+                    break
 
     if "#EXT-X-STREAM-INF" in txt:  # master playlist，挑最高带宽
         lines = [ln.strip() for ln in txt.splitlines()]
@@ -815,7 +1971,10 @@ def hls_download(url: str, out_path: str, headers: dict, force: bool = False) ->
             print(f"  HLS 码率: {best_bw // 1000} kbps")
 
     cur_key = cur_iv = init_uri = None
-    segs: list[tuple[str, str | None, str | None]] = []
+    init_range = None
+    pending_range = None
+    range_off = 0
+    segs: list[tuple] = []
     for ln in (x.strip() for x in txt.splitlines()):
         if ln.startswith("#EXT-X-KEY"):
             m = re.search(r"METHOD=([A-Z0-9-]+)", ln)
@@ -833,8 +1992,18 @@ def hls_download(url: str, out_path: str, headers: dict, force: bool = False) ->
             um = re.search(r'URI="([^"]+)"', ln)
             if um:
                 init_uri = urllib.parse.urljoin(url, um.group(1))
+                rm = re.search(r'BYTERANGE="(\d+)(?:@(\d+))?"', ln)
+                init_range = (int(rm.group(2) or 0), int(rm.group(1))) if rm else None
+        elif ln.startswith("#EXT-X-BYTERANGE"):
+            bm = re.search(r"(\d+)(?:@(\d+))?", ln)
+            if bm:
+                if bm.group(2) is not None:
+                    range_off = int(bm.group(2))
+                pending_range = (range_off, int(bm.group(1)))
+                range_off += int(bm.group(1))
         elif ln and not ln.startswith("#"):
-            segs.append((urllib.parse.urljoin(url, ln), cur_key, cur_iv))
+            segs.append((urllib.parse.urljoin(url, ln), cur_key, cur_iv, pending_range))
+            pending_range = None
     if not segs:
         raise DownloadError("m3u8 里没有分片")
 
@@ -853,11 +2022,15 @@ def hls_download(url: str, out_path: str, headers: dict, force: bool = False) ->
     t0 = time.time()
 
     def fetch(job):
-        idx, (seg_url, kurl, iv) = job
+        idx, (seg_url, kurl, iv, rng) = job
+        hdrs = headers
+        if rng:
+            hdrs = dict(headers or {})
+            hdrs["Range"] = f"bytes={rng[0]}-{rng[0] + rng[1] - 1}"
         last = None
         for attempt in range(3):
             try:
-                data = http_get(seg_url, headers, timeout=60).read()
+                data = http_get(seg_url, hdrs, timeout=60).read()
                 break
             except Exception as e:  # noqa: BLE001
                 last = e
@@ -885,27 +2058,91 @@ def hls_download(url: str, out_path: str, headers: dict, force: bool = False) ->
         print()
 
         has_ffmpeg = bool(shutil.which("ffmpeg"))
-        out = os.path.join(os.path.dirname(out_path) or ".",
-                           os.path.splitext(os.path.basename(out_path))[0] + ".ts")
+        base = os.path.splitext(os.path.basename(out_path))[0]
+        folder = os.path.dirname(out_path) or "."
+        os.makedirs(folder, exist_ok=True)
+
+        init_bytes = b""
+        if init_uri:
+            ih = headers
+            if init_range:
+                ih = dict(headers or {})
+                ih["Range"] = f"bytes={init_range[0]}-{init_range[0] + init_range[1] - 1}"
+            init_bytes = http_get(init_uri, ih, timeout=30).read()
+        is_fmp4 = init_bytes[4:8] == b"ftyp"  # EXT-X-MAP 给的是 fMP4 init 段
+
+        out = os.path.join(folder, base + (".mp4" if is_fmp4 else ".ts"))
         if os.path.exists(out) and not force:
             out = unique_path(out)
-        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
 
         with open(out, "wb") as fo:
-            if init_uri:
-                fo.write(http_get(init_uri, headers, timeout=30).read())
+            if init_bytes:
+                fo.write(init_bytes)
             for p in parts:
                 with open(p, "rb") as fi:
                     shutil.copyfileobj(fi, fo, 1 << 22)
 
-        if has_ffmpeg:
-            mp4 = os.path.splitext(out)[0] + ".mp4"
-            r = subprocess.run(["ffmpeg", "-y" if force else "-n", "-i", out,
-                                "-c", "copy", "-bsf:a", "aac_adtstoasc", mp4],
+        if is_fmp4:
+            # 分片式 fMP4（moof）有些老播放器不认，整理成普通 MP4
+            try:
+                tmp_mp4 = out + ".remux.mp4"
+                _remux_mp4_file(out, tmp_mp4)
+                os.replace(tmp_mp4, out)
+                print("  已整理为标准 MP4（可直接播放）")
+            except Exception as e:  # noqa: BLE001
+                print(f"  [!] fMP4 整理失败（{e}），保留分片式 MP4")
+        if has_ffmpeg and not is_fmp4:
+            mp4 = os.path.join(folder, base + ".mp4")
+            if os.path.exists(mp4) and not force:
+                mp4 = unique_path(mp4)
+            r = subprocess.run(["ffmpeg", "-y", "-i", out, "-c", "copy",
+                                "-bsf:a", "aac_adtstoasc", mp4],
                                capture_output=True)
-            if r.returncode == 0 and os.path.exists(mp4):
+            if r.returncode == 0 and os.path.exists(mp4) and os.path.getsize(mp4) > 0:
                 os.remove(out)
                 out = mp4
+            elif os.path.exists(mp4):
+                os.remove(mp4)
+        elif not is_fmp4:
+            # 没有 ffmpeg 也不将就：内置纯 Python 转封装，直接出标准 MP4
+            mp4 = os.path.join(folder, base + ".mp4")
+            if os.path.exists(mp4) and not force:
+                mp4 = unique_path(mp4)
+            try:
+                _remux_ts_to_mp4(out, mp4)
+                os.remove(out)
+                out = mp4
+                print("  已转封装为 MP4（内置引擎，无需 ffmpeg）")
+            except Exception as e:  # noqa: BLE001
+                print(f"  [!] 自动转 MP4 失败（{e}），保留 .ts")
+
+        # 独立音频轨：单独下完再合并，保证有声音
+        if audio_url:
+            print("  独立音轨: 单独下载后合并")
+            aout = None
+            try:
+                abase = os.path.join(folder, base + ".audio")
+                aout = hls_download(audio_url, abase + ".mp4", headers, force=True)
+                if aout.lower().endswith(".ts"):
+                    m4a = abase + ".m4a.mp4"
+                    _ts_audio_to_mp4(aout, m4a)
+                    os.remove(aout)
+                    aout = m4a
+                if out.lower().endswith(".mp4"):
+                    tmp = out + ".merge.mp4"
+                    _merge_mp4_tracks(out, aout, tmp)
+                    os.replace(tmp, out)
+                    print("  已合并音轨")
+                else:
+                    print("  [!] 视频不是 MP4，跳过音轨合并")
+            except Exception as e:  # noqa: BLE001
+                print(f"  [!] 音轨合并失败（{e}）")
+            finally:
+                if aout:
+                    try:
+                        os.remove(aout)
+                    except OSError:
+                        pass
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -1157,6 +2394,7 @@ def build_parser() -> argparse.ArgumentParser:
   python H_seftom.py "7.88 复制打开抖音… https://v.douyin.com/xxxx/" -o D:/视频
   python H_seftom.py "<链接>" --detect          # 只看来源判定
   python H_seftom.py "BV1xx411c7mD" --as bilibili
+  python H_seftom.py --bili-login              # 扫码登录 B站（之后自动 1080P+）
 """,
     )
     p.add_argument("items", nargs="*", metavar="链接/分享文字",
@@ -1172,8 +2410,27 @@ def build_parser() -> argparse.ArgumentParser:
                    help="直接用 yt-dlp 下载（跳过本程序自己的解析）")
     p.add_argument("--no-fallback", action="store_true",
                    help="禁用自动兜底（默认本程序失败后会自动改用 yt-dlp 再试一次）")
+    p.add_argument("--bili-login", action="store_true",
+                   help="扫码登录 B站并保存 SESSDATA（之后自动下 1080P+）")
+    p.add_argument("--bili-logout", action="store_true",
+                   help="删除本地保存的 B站登录信息")
+    p.add_argument("--play", action="store_true",
+                   help="下载完成后用系统默认播放器打开（MP4 双击即可播）")
     p.add_argument("-V", "--version", action="version", version=f"{PROG} {__version__}")
     return p
+
+
+def open_file(path: str) -> None:
+    """用系统默认程序打开（不依赖任何额外工具）。"""
+    try:
+        if os.name == "nt":
+            os.startfile(path)  # noqa: S606
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except Exception as e:  # noqa: BLE001
+        print(f"  [!] 打开失败：{e}")
 
 
 def run_one(item: str, args: argparse.Namespace) -> str | None:
@@ -1210,11 +2467,23 @@ def run_one(item: str, args: argparse.Namespace) -> str | None:
         try:
             return yt_dlp_dl(target, args.out, args.force)
         except Exception as e2:  # noqa: BLE001
-            raise DownloadError(f"{e}；yt-dlp 兜底也失败：{e2}")
+            raise DownloadError(f"两条通道都没成功\n  本程序：{e}\n  yt-dlp：{e2}")
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+
+    if args.bili_login:
+        return bili_login()
+    if args.bili_logout:
+        cfg = load_config()
+        if cfg.pop("bili_sessdata", None) is not None:
+            save_config(cfg)
+            print("OK: 已删除本地保存的 B站登录信息")
+        else:
+            print("没有保存过 B站登录信息")
+        return 0
+
     if not args.items:
         build_parser().print_help()
         return 2
@@ -1224,7 +2493,9 @@ def main(argv: list[str] | None = None) -> int:
         if len(args.items) > 1:
             print(f"\n===== [{idx}/{len(args.items)}] =====")
         try:
-            run_one(item, args)
+            out = run_one(item, args)
+            if args.play and out:
+                open_file(out)
             ok += 1
         except KeyboardInterrupt:
             print("\n已中断")
